@@ -759,12 +759,19 @@ async fn system_identity_is_server_derived_and_separate() {
             Request::post(format!("{prefix}/api/v1/nodes/{node_id}/rpc"))
                 .header("content-type", "application/json")
         };
-        let body = json!({"method":"sys.snapshot", "actor":"pretend-admin"});
+        let spoof_body = json!({"method":"sys.snapshot", "actor":"pretend-admin"});
+        let body = json!({"method":"sys.snapshot"});
+        assert_eq!(
+            send(&router, req().header("authorization", &bearer), spoof_body)
+                .await
+                .status(),
+            400
+        );
         assert_eq!(
             send(&router, req().header("cookie", &cookie), body.clone())
                 .await
                 .status(),
-            401
+            if prefix.is_empty() { 401 } else { 403 }
         );
         assert_eq!(
             send(

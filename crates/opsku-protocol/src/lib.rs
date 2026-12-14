@@ -644,14 +644,21 @@ pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
     match method {
         "svc.action" => matches!(
             params.get("action").and_then(|v| v.as_str()),
-            Some("stop" | "restart")
+            Some("start" | "stop" | "restart" | "reload")
         ),
         "docker.action" => matches!(
             params.get("action").and_then(|v| v.as_str()),
-            Some("stop" | "restart" | "remove")
+            Some("start" | "stop" | "restart" | "remove" | "kill")
         ),
         "docker.compose_apply"
         | "docker.compose_down"
+        | "docker.safe_pull"
+        | "backup.run"
+        | "backup.restore"
+        | "git.deploy_compose"
+        | "edge.route_sync"
+        | "edge.route_remove"
+        | "db.provision"
         | "agent.self_update"
         | "fw.apply"
         | "fw.allow_temp"

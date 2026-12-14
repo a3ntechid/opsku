@@ -5,6 +5,7 @@
 	import { goto } from '$app/navigation';
 	import {
 		LayoutDashboard,
+		ClipboardCheck,
 		Settings,
 		UserCheck,
 		LogOut,
@@ -29,6 +30,7 @@
 
 	let navItems = $derived([
 		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true },
+		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true },
 		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin },
 		{ href: '/opsku/akun', label: 'Akun', icon: UserCheck, show: true }
 	].filter((item) => item.show));

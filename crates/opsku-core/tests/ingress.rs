@@ -580,7 +580,7 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
         .unwrap();
     assert_eq!(unprefixed_session.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Machine writes and RPC stay closed to session users until T4
+    // 3. Session POST writes and RPC require Origin + CSRF under T4 policy
     let create_by_session = client
         .post(format!("{origin}/opsku/api/v1/nodes"))
         .header("cookie", &session_cookie)
@@ -588,7 +588,7 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
         .send()
         .await
         .unwrap();
-    assert_eq!(create_by_session.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(create_by_session.status(), StatusCode::FORBIDDEN);
 
     let rpc_by_session = client
         .post(format!("{origin}/opsku/api/v1/nodes/{node_id}/rpc"))
@@ -597,7 +597,7 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
         .send()
         .await
         .unwrap();
-    assert_eq!(rpc_by_session.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(rpc_by_session.status(), StatusCode::FORBIDDEN);
 
     // 4. OPSKU_ADMIN_TOKEN still works on both paths
     for p in ["/api/v1/nodes", "/opsku/api/v1/nodes"] {

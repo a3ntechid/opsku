@@ -1,7 +1,9 @@
 pub mod accounts;
+pub mod approvals;
 pub mod auth;
 pub mod config;
 pub mod crypto;
+pub mod policy;
 pub mod sso;
 pub mod web;
 
@@ -11,7 +13,7 @@ use axum::{
         OriginalUri, Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -22,8 +24,8 @@ use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, EnrollRequest, EnrollResponse, Envelope, ErrorCode,
     FrameKind, LogsSubscribe, LogsUnsubscribe, MAX_FRAME_BYTES, MetricsTick, RpcRequest,
-    RpcResponse, TermClose, TermOpen, generate_nonce_b64, is_destructive_rpc, is_valid_safe_name,
-    lint_compose_yaml, sha256_hex, verify_challenge,
+    RpcResponse, TermClose, TermOpen, generate_nonce_b64, is_valid_safe_name, lint_compose_yaml,
+    sha256_hex, verify_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -272,9 +274,13 @@ pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Ro
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
+        .nest("/api/v1", approvals::routes(state.clone()))
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
-        .nest("/opsku/api/v1", accounts::routes(state.clone()))
+        .nest(
+            "/opsku/api/v1",
+            accounts::routes(state.clone()).merge(approvals::routes(state.clone())),
+        )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/api", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found))
@@ -304,9 +310,13 @@ pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
+        .nest("/api/v1", approvals::routes(state.clone()))
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
-        .nest("/opsku/api/v1", accounts::routes(state.clone()))
+        .nest(
+            "/opsku/api/v1",
+            accounts::routes(state.clone()).merge(approvals::routes(state.clone())),
+        )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/opsku", get(index_ui))
         .route("/opsku/", get(index_ui))
@@ -341,13 +351,16 @@ fn check_admin_auth(headers: &HeaderMap, expected: &str) -> bool {
     token.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
-fn check_machine_ws(headers: &HeaderMap, expected: &str, legacy: Option<&str>) -> bool {
-    if headers.contains_key("authorization") {
-        return check_admin_auth(headers, expected);
-    }
-    !expected.is_empty()
-        && matches!(auth::session_token(headers), Ok(None))
-        && legacy.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
+fn auth_error_response(err: auth::AuthError) -> Response {
+    let mut res = err.into_response();
+    auth::security_headers(&mut res);
+    res
+}
+
+fn json_with_sec_headers(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    auth::security_headers(&mut res);
+    res
 }
 
 async fn index_ui() -> Html<&'static str> {
@@ -469,19 +482,38 @@ struct CreateNodeResponse {
 
 async fn create_node(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Json(req): Json<CreateNodeRequest>,
-) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        );
+) -> Response {
+    let (ctx, _) = match approvals::resolve_for_request(
+        &state,
+        &headers,
+        orig_uri.path(),
+        &Method::POST,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+    if let Err(e) = policy::authorize(
+        &ctx,
+        &policy::Target {
+            kind: policy::TargetKind::Fleet,
+            id: None,
+            node_id: None,
+            env: Some(req.env.clone()),
+            revision: 0,
+        },
+        &policy::Action::CreateNode,
+    ) {
+        return auth_error_response(e);
     }
     if req.name.trim().is_empty() || !matches!(req.env.as_str(), "dev" | "staging" | "prod") {
-        return (
+        return json_with_sec_headers(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid name or env (dev|staging|prod)" })),
+            json!({ "error": "invalid name or env (dev|staging|prod)" }),
         );
     }
 
@@ -494,12 +526,12 @@ async fn create_node(
     );
     let token_hash = sha256_hex(raw_token.as_bytes());
 
-    let mut tx = match state.db.begin().await {
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
         Ok(t) => t,
         Err(_) => {
-            return (
+            return json_with_sec_headers(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "db transaction failed" })),
+                json!({ "error": "db transaction failed" }),
             );
         }
     };
@@ -513,9 +545,9 @@ async fn create_node(
         .await
         .is_err()
     {
-        return (
+        return json_with_sec_headers(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to create node" })),
+            json!({ "error": "failed to create node" }),
         );
     }
 
@@ -530,29 +562,37 @@ async fn create_node(
     .await
     .is_err()
     {
-        return (
+        return json_with_sec_headers(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to issue token" })),
+            json!({ "error": "failed to issue token" }),
         );
     }
 
-    if tx.commit().await.is_err() {
-        return (
+    if approvals::audit_event(
+        &mut tx,
+        &ctx.actor,
+        Some(&node_id.to_string()),
+        "node.create",
+        json!({ "name": req.name.trim(), "env": req.env }),
+    )
+    .await
+    .is_err()
+        || tx.commit().await.is_err()
+    {
+        return json_with_sec_headers(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "commit failed" })),
+            json!({ "error": "commit failed" }),
         );
     }
 
-    (
+    json_with_sec_headers(
         StatusCode::CREATED,
-        Json(
-            serde_json::to_value(CreateNodeResponse {
-                node_id,
-                enrollment_token: raw_token,
-                expires_at,
-            })
-            .expect("serialize"),
-        ),
+        serde_json::to_value(CreateNodeResponse {
+            node_id,
+            enrollment_token: raw_token,
+            expires_at,
+        })
+        .expect("serialize"),
     )
 }
 
@@ -588,34 +628,21 @@ async fn list_nodes(
                 .into_response();
         }
     };
-    let session_allowed = orig_uri.path().starts_with("/opsku/");
-    match ctx.kind {
-        auth::AuthKind::System => {}
-        auth::AuthKind::Session if session_allowed => {}
-        auth::AuthKind::ApiKey => {
-            return (
-                StatusCode::FORBIDDEN,
-                [
-                    (header::CACHE_CONTROL, "private, no-store"),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                    (header::X_FRAME_OPTIONS, "DENY"),
-                ],
-                Json(json!({ "error": "forbidden" })),
-            )
-                .into_response();
-        }
-        _ => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [
-                    (header::CACHE_CONTROL, "private, no-store"),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                    (header::X_FRAME_OPTIONS, "DENY"),
-                ],
-                Json(json!({ "error": "unauthorized" })),
-            )
-                .into_response();
-        }
+    if let Err(e) = approvals::check_session_prefix(&ctx, orig_uri.path()) {
+        return auth_error_response(e);
+    }
+    if let Err(e) = policy::authorize(
+        &ctx,
+        &policy::Target {
+            kind: policy::TargetKind::Fleet,
+            id: None,
+            node_id: None,
+            env: None,
+            revision: 0,
+        },
+        &policy::Action::ReadNodes,
+    ) {
+        return auth_error_response(e);
     }
 
     let rows = match sqlx::query(
@@ -676,12 +703,11 @@ async fn list_nodes(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DispatchRpcBody {
     method: String,
     #[serde(default)]
     idempotency_key: Option<String>,
-    #[serde(skip_deserializing, default = "default_actor")]
-    actor: String,
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
@@ -692,105 +718,197 @@ struct DispatchRpcBody {
     params: serde_json::Value,
 }
 
-fn default_actor() -> String {
-    "system".to_string()
-}
-
 fn default_timeout_ms() -> u64 {
     15_000
 }
 
 async fn dispatch_node_rpc(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     AxumPath(node_id): AxumPath<Uuid>,
-    Json(body): Json<DispatchRpcBody>,
-) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let (ctx, _) = match approvals::resolve_for_request(
+        &state,
+        &headers,
+        orig_uri.path(),
+        &Method::POST,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+    if raw.get("actor").is_some() {
+        return json_with_sec_headers(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "code": "FORBIDDEN_ACTOR_FIELD",
+                    "message": "caller-supplied actor field is forbidden",
+                    "retryable": false
+                }
+            }),
         );
     }
-
-    let node_id_str = node_id.to_string();
-    let env: String = match sqlx::query_scalar("SELECT env FROM nodes WHERE id = ?")
-        .bind(&node_id_str)
-        .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(e)) => e,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "node not found" })),
-            );
-        }
+    let body: DispatchRpcBody = match serde_json::from_value(raw) {
+        Ok(b) => b,
         Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "db lookup failed" })),
+            return json_with_sec_headers(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": {
+                        "code": "INVALID_REQUEST",
+                        "message": "invalid rpc payload",
+                        "retryable": false
+                    }
+                }),
             );
         }
     };
 
-    // Prod guardrail: destructive mutations on env=prod require explicit approval_id unless dry_run=true.
-    if env == "prod"
-        && !body.dry_run
-        && is_destructive_rpc(&body.method, &body.params)
-        && body
-            .approval_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
-        return (
-            StatusCode::PRECONDITION_REQUIRED,
-            Json(
+    let node_id_str = node_id.to_string();
+    let idempotency_key = body
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let op_id = Uuid::new_v4().to_string();
+    let now_rfc = Utc::now().to_rfc3339();
+    let now_unix = Utc::now().timestamp();
+    let clean_approval = body
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(t) => t,
+        Err(_) => return auth_error_response(auth::AuthError::Unavailable),
+    };
+
+    let (node_name, target) = match approvals::load_node_target(&mut tx, node_id).await {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+
+    let action = policy::Action::DispatchRpc {
+        method: body.method.clone(),
+        params: body.params.clone(),
+        dry_run: body.dry_run,
+    };
+    let decision = match policy::authorize(&ctx, &target, &action) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = approvals::audit_event(
+                &mut tx,
+                &ctx.actor,
+                Some(&node_id_str),
+                "rpc.denied",
+                json!({ "method": body.method, "dry_run": body.dry_run }),
+            )
+            .await;
+            let _ = tx.commit().await;
+            return auth_error_response(e);
+        }
+    };
+
+    if decision == policy::Decision::RequireProdApproval {
+        let Some(ref apr_id) = clean_approval else {
+            let _ = approvals::audit_event(
+                &mut tx,
+                &ctx.actor,
+                Some(&node_id_str),
+                "rpc.approval_required",
+                json!({ "method": body.method }),
+            )
+            .await;
+            let _ = tx.commit().await;
+            return json_with_sec_headers(
+                StatusCode::PRECONDITION_REQUIRED,
                 serde_json::to_value(RpcResponse::failure(
                     ErrorCode::ApprovalRequired,
-                    "destructive RPC on prod node requires approval_id (or dry_run=true)",
+                    "production mutation requires an approved single-use approval_id",
                     false,
                 ))
                 .expect("serialize"),
-            ),
-        );
+            );
+        };
+        let action_scope = policy::action_scope_for_rpc(&body.method, &body.params);
+        let resource_id = policy::resource_id_for_rpc(&body.method, &body.params, &node_name);
+        let expected_hash = policy::params_hash(&body.params);
+        if let Err(err) = approvals::consume_approval_in_tx(
+            &mut tx,
+            &approvals::ApprovalBinding {
+                approval_id: apr_id,
+                node_id: &node_id_str,
+                action_scope: &action_scope,
+                resource_id: &resource_id,
+                params_hash: &expected_hash,
+                target_revision: target.revision,
+                operation_id: &op_id,
+            },
+            now_unix,
+        )
+        .await
+        {
+            let _ = approvals::audit_event(
+                &mut tx,
+                &ctx.actor,
+                Some(&node_id_str),
+                "approval.consume_denied",
+                json!({
+                    "approval_id": apr_id,
+                    "method": body.method,
+                    "code": err.code,
+                }),
+            )
+            .await;
+            let _ = tx.commit().await;
+            let mut res = err.into_response();
+            auth::security_headers(&mut res);
+            return res;
+        }
     }
-
-    let idempotency_key = body
-        .idempotency_key
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let op_id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
 
     if sqlx::query(
         "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)",
     )
     .bind(&op_id)
     .bind(&node_id_str)
-    .bind(&body.actor)
+    .bind(&ctx.actor)
     .bind(&body.method)
     .bind(&idempotency_key)
     .bind(if body.dry_run { 1i64 } else { 0i64 })
-    .bind(&body.approval_id)
-    .bind(&now)
-    .execute(&state.db)
+    .bind(&clean_approval)
+    .bind(&now_rfc)
+    .execute(&mut *tx)
     .await
     .is_err()
     {
-        return (
+        return json_with_sec_headers(
             StatusCode::CONFLICT,
-            Json(json!({ "error": "duplicate idempotency_key or operation insert failed" })),
+            json!({
+                "error": {
+                    "code": "IDEMPOTENCY_CONFLICT",
+                    "message": "duplicate idempotency_key or operation insert failed",
+                    "retryable": false
+                }
+            }),
         );
+    }
+
+    if tx.commit().await.is_err() {
+        return auth_error_response(auth::AuthError::Unavailable);
     }
 
     let rpc_req = RpcRequest {
         idempotency_key: idempotency_key.clone(),
-        actor: body.actor.clone(),
+        actor: ctx.actor.clone(),
         timeout_ms: body.timeout_ms,
         dry_run: body.dry_run,
-        approval_id: body.approval_id.clone(),
+        approval_id: clean_approval,
         params: body.params.clone(),
     };
 
@@ -813,52 +931,177 @@ async fn dispatch_node_rpc(
     .execute(&state.db)
     .await;
 
-    let _ = sqlx::query(
-        "INSERT INTO audit_logs (id, actor, node_id, action, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&body.actor)
-    .bind(&node_id_str)
-    .bind(format!("rpc.{}", body.method))
-    .bind(
-        json!({
-            "op_id": op_id,
-            "idempotency_key": idempotency_key,
-            "dry_run": body.dry_run,
-            "ok": resp.ok,
-        })
-        .to_string(),
-    )
-    .bind(&finished)
-    .execute(&state.db)
-    .await;
+    if let Ok(mut conn) = state.db.acquire().await {
+        let _ = approvals::audit_event(
+            &mut conn,
+            &ctx.actor,
+            Some(&node_id_str),
+            &format!("rpc.{}", body.method),
+            json!({
+                "op_id": op_id,
+                "idempotency_key": idempotency_key,
+                "dry_run": body.dry_run,
+                "ok": resp.ok,
+            }),
+        )
+        .await;
+    }
 
-    (status, Json(serde_json::to_value(resp).expect("serialize")))
+    json_with_sec_headers(status, serde_json::to_value(resp).expect("serialize"))
 }
 
 #[derive(Debug, Deserialize)]
-struct TokenQuery {
+struct TermWsQuery {
     token: Option<String>,
+    approval_id: Option<String>,
 }
 
 async fn node_terminal_ws(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     AxumPath(node_id): AxumPath<Uuid>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<TermWsQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
-) -> impl IntoResponse {
-    if !check_machine_ws(&headers, &state.admin_token, q.token.as_deref()) {
-        return StatusCode::UNAUTHORIZED.into_response();
+) -> Response {
+    // Reject query-string auth tokens unconditionally.
+    if q.token.is_some() {
+        return auth_error_response(auth::AuthError::Unauthorized);
     }
+    let ctx = match auth::resolve(&state, &headers).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e),
+    };
+    if let Err(e) = approvals::check_session_prefix(&ctx, orig_uri.path()) {
+        return auth_error_response(e);
+    }
+    if ctx.kind != auth::AuthKind::Session {
+        return auth_error_response(auth::AuthError::Forbidden);
+    }
+    if auth::single_header(&headers, "origin") != Some(state.public_origin.as_str()) {
+        return auth_error_response(auth::AuthError::Forbidden);
+    }
+    let raw_token = match auth::session_token(&headers) {
+        Ok(Some(t)) => t,
+        _ => return auth_error_response(auth::AuthError::Unauthorized),
+    };
+    let session_hash = sha256_hex(raw_token.as_bytes());
+    let user_id = match ctx.user_id.as_deref() {
+        Some(u) => u.to_string(),
+        None => return auth_error_response(auth::AuthError::Forbidden),
+    };
+
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(t) => t,
+        Err(_) => return auth_error_response(auth::AuthError::Unavailable),
+    };
+    let allow_shell: bool =
+        match sqlx::query_scalar("SELECT allow_shell = 1 FROM users WHERE id = ? AND active = 1")
+            .bind(&user_id)
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return auth_error_response(auth::AuthError::Unauthorized),
+            Err(_) => return auth_error_response(auth::AuthError::Unavailable),
+        };
+    if !allow_shell {
+        return auth_error_response(auth::AuthError::Forbidden);
+    }
+    let (node_name, target) = match approvals::load_node_target(&mut tx, node_id).await {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+    let decision = match policy::authorize(&ctx, &target, &policy::Action::OpenTerminal) {
+        Ok(d) => d,
+        Err(e) => return auth_error_response(e),
+    };
+    if decision == policy::Decision::RequireProdApproval {
+        let Some(apr_id) = q
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_with_sec_headers(
+                StatusCode::PRECONDITION_REQUIRED,
+                json!({
+                    "error": {
+                        "code": "APPROVAL_REQUIRED",
+                        "message": "production terminal requires approved approval_id",
+                        "retryable": false
+                    }
+                }),
+            );
+        };
+        let op_id = Uuid::new_v4().to_string();
+        let node_id_str = node_id.to_string();
+        let empty_hash = policy::params_hash(&json!({}));
+        let now_unix = Utc::now().timestamp();
+        if let Err(err) = approvals::consume_approval_in_tx(
+            &mut tx,
+            &approvals::ApprovalBinding {
+                approval_id: apr_id,
+                node_id: &node_id_str,
+                action_scope: "node.terminal",
+                resource_id: &node_name,
+                params_hash: &empty_hash,
+                target_revision: target.revision,
+                operation_id: &op_id,
+            },
+            now_unix,
+        )
+        .await
+        {
+            let mut res = err.into_response();
+            auth::security_headers(&mut res);
+            return res;
+        }
+        if sqlx::query(
+            "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at) VALUES (?, ?, ?, 'node.terminal', ?, 0, ?, 'running', ?)",
+        )
+        .bind(&op_id)
+        .bind(&node_id_str)
+        .bind(&ctx.actor)
+        .bind(format!("term-{op_id}"))
+        .bind(apr_id)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        {
+            return auth_error_response(auth::AuthError::Unavailable);
+        }
+    }
+    let _ = approvals::audit_event(
+        &mut tx,
+        &ctx.actor,
+        Some(&node_id.to_string()),
+        "terminal.open",
+        json!({ "env": target.env }),
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return auth_error_response(auth::AuthError::Unavailable);
+    }
+
     let Ok(ws) = ws else {
         return StatusCode::UPGRADE_REQUIRED.into_response();
     };
+    let expected_role = ctx.role.clone();
     ws.max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_terminal_bridge(socket, state, node_id))
+        .on_upgrade(move |socket| {
+            handle_terminal_bridge(socket, state, node_id, session_hash, expected_role)
+        })
 }
 
-async fn handle_terminal_bridge(socket: WebSocket, state: AppState, node_id: Uuid) {
+async fn handle_terminal_bridge(
+    socket: WebSocket,
+    state: AppState,
+    node_id: Uuid,
+    session_hash: String,
+    expected_role: String,
+) {
     let channel_id = Uuid::new_v4();
     let (mut client_tx, mut client_rx) = socket.split();
     let (agent_to_client_tx, mut agent_to_client_rx) = mpsc::channel::<Envelope>(128);
@@ -909,20 +1152,37 @@ async fn handle_terminal_bridge(socket: WebSocket, state: AppState, node_id: Uui
         }
     });
 
-    while let Some(Ok(msg)) = client_rx.next().await {
-        let Message::Text(txt) = msg else { continue };
-        let Ok(mut env) = serde_json::from_str::<Envelope>(&txt) else {
-            continue;
-        };
-        if env.kind != FrameKind::Stream {
-            continue;
-        }
-        // Always stamp server-assigned channel_id so client cannot hijack another stream.
-        if let Some(obj) = env.payload.as_object_mut() {
-            obj.insert("channel_id".into(), json!(channel_id));
-        }
-        if state.hub.send_to_agent(node_id, env).await.is_err() {
-            break;
+    let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
+    recheck.tick().await;
+    loop {
+        tokio::select! {
+            _ = recheck.tick() => {
+                let Ok(mut conn) = state.db.acquire().await else { break };
+                let ok = matches!(
+                    auth::live_session(&mut conn, &session_hash).await,
+                    Ok(s) if s.user.allow_shell && s.user.role == expected_role
+                );
+                if !ok {
+                    break;
+                }
+            }
+            next_msg = client_rx.next() => {
+                let Some(Ok(msg)) = next_msg else { break };
+                let Message::Text(txt) = msg else { continue };
+                let Ok(mut env) = serde_json::from_str::<Envelope>(&txt) else {
+                    continue;
+                };
+                if env.kind != FrameKind::Stream {
+                    continue;
+                }
+                // Always stamp server-assigned channel_id so client cannot hijack another stream.
+                if let Some(obj) = env.payload.as_object_mut() {
+                    obj.insert("channel_id".into(), json!(channel_id));
+                }
+                if state.hub.send_to_agent(node_id, env).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -952,19 +1212,38 @@ struct LintComposeBody {
 
 async fn lint_compose_endpoint(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<LintComposeBody>,
-) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        );
+) -> Response {
+    let (ctx, _) = match approvals::resolve_for_request(
+        &state,
+        &headers,
+        orig_uri.path(),
+        &Method::POST,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+    if let Err(e) = policy::authorize(
+        &ctx,
+        &policy::Target {
+            kind: policy::TargetKind::Fleet,
+            id: None,
+            node_id: None,
+            env: None,
+            revision: 0,
+        },
+        &policy::Action::ComposeLint,
+    ) {
+        return auth_error_response(e);
     }
     let report = lint_compose_yaml(&body.yaml);
-    (
+    json_with_sec_headers(
         StatusCode::OK,
-        Json(serde_json::to_value(report).unwrap_or_default()),
+        serde_json::to_value(report).unwrap_or_default(),
     )
 }
 
@@ -983,16 +1262,42 @@ fn default_ws_tail() -> u32 {
 
 async fn node_logs_ws(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     AxumPath(node_id): AxumPath<Uuid>,
     headers: HeaderMap,
     Query(q): Query<LogsWsQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
-) -> impl IntoResponse {
-    if !check_machine_ws(&headers, &state.admin_token, q.token.as_deref()) {
-        return StatusCode::UNAUTHORIZED.into_response();
+) -> Response {
+    // Reject query-string auth tokens unconditionally.
+    if q.token.is_some() {
+        return auth_error_response(auth::AuthError::Unauthorized);
+    }
+    let ctx = match auth::resolve(&state, &headers).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e),
+    };
+    if let Err(e) = approvals::check_session_prefix(&ctx, orig_uri.path()) {
+        return auth_error_response(e);
+    }
+    if ctx.kind == auth::AuthKind::Session
+        && auth::single_header(&headers, "origin") != Some(state.public_origin.as_str())
+    {
+        return auth_error_response(auth::AuthError::Forbidden);
     }
     if !matches!(q.source.as_str(), "docker" | "systemd") || !is_valid_safe_name(&q.target) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let target = {
+        let Ok(mut conn) = state.db.acquire().await else {
+            return auth_error_response(auth::AuthError::Unavailable);
+        };
+        match approvals::load_node_target(&mut conn, node_id).await {
+            Ok((_, t)) => t,
+            Err(e) => return auth_error_response(e),
+        }
+    };
+    if let Err(e) = policy::authorize(&ctx, &target, &policy::Action::ReadLogs) {
+        return auth_error_response(e);
     }
     let Ok(ws) = ws else {
         return StatusCode::UPGRADE_REQUIRED.into_response();
@@ -1071,62 +1376,165 @@ struct CreateBackupScheduleBody {
     name: String,
     interval_secs: i64,
     params: serde_json::Value,
+    #[serde(default)]
+    approval_id: Option<String>,
 }
 
 async fn create_backup_schedule(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Json(body): Json<CreateBackupScheduleBody>,
-) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        );
-    }
+) -> Response {
+    let (ctx, _) = match approvals::resolve_for_request(
+        &state,
+        &headers,
+        orig_uri.path(),
+        &Method::POST,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
     if body.name.trim().is_empty() || body.interval_secs < 300 {
-        return (
+        return json_with_sec_headers(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "name required and interval_secs must be >= 300" })),
+            json!({ "error": "name required and interval_secs must be >= 300" }),
         );
     }
     let id = Uuid::new_v4().to_string();
+    let op_id = Uuid::new_v4().to_string();
     let now = Utc::now();
+    let now_unix = now.timestamp();
     let next_run = (now + Duration::seconds(body.interval_secs)).to_rfc3339();
+    let node_id_str = body.node_id.to_string();
+
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(t) => t,
+        Err(_) => return auth_error_response(auth::AuthError::Unavailable),
+    };
+    let (node_name, target) = match approvals::load_node_target(&mut tx, body.node_id).await {
+        Ok(v) => v,
+        Err(e) => return auth_error_response(e),
+    };
+    let decision = match policy::authorize(&ctx, &target, &policy::Action::CreateBackupSchedule) {
+        Ok(d) => d,
+        Err(e) => return auth_error_response(e),
+    };
+    let clean_approval = body
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if decision == policy::Decision::RequireProdApproval {
+        let Some(ref apr_id) = clean_approval else {
+            return json_with_sec_headers(
+                StatusCode::PRECONDITION_REQUIRED,
+                json!({
+                    "error": {
+                        "code": "APPROVAL_REQUIRED",
+                        "message": "production backup schedule requires approval_id",
+                        "retryable": false
+                    }
+                }),
+            );
+        };
+        let resource_id = policy::resource_id_for_rpc("backup.run", &body.params, &node_name);
+        let expected_hash = policy::params_hash(&body.params);
+        if let Err(err) = approvals::consume_approval_in_tx(
+            &mut tx,
+            &approvals::ApprovalBinding {
+                approval_id: apr_id,
+                node_id: &node_id_str,
+                action_scope: "backup.schedule",
+                resource_id: &resource_id,
+                params_hash: &expected_hash,
+                target_revision: target.revision,
+                operation_id: &op_id,
+            },
+            now_unix,
+        )
+        .await
+        {
+            let mut res = err.into_response();
+            auth::security_headers(&mut res);
+            return res;
+        }
+    }
+
     if sqlx::query(
         "INSERT INTO backup_schedules (id, node_id, name, interval_secs, params_json, enabled, next_run_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(&id)
-    .bind(body.node_id.to_string())
+    .bind(&node_id_str)
     .bind(body.name.trim())
     .bind(body.interval_secs)
     .bind(body.params.to_string())
     .bind(&next_run)
     .bind(now.to_rfc3339())
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .is_err()
     {
-        return (
+        return json_with_sec_headers(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "failed creating backup schedule (verify node_id)" })),
+            json!({ "error": "failed creating backup schedule (verify node_id)" }),
         );
     }
-    (
+    let _ = sqlx::query(
+        "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at, finished_at) VALUES (?, ?, ?, 'backup.schedule', ?, 0, ?, 'succeeded', ?, ?)",
+    )
+    .bind(&op_id)
+    .bind(&node_id_str)
+    .bind(&ctx.actor)
+    .bind(format!("sched-create-{id}"))
+    .bind(&clean_approval)
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(&mut *tx)
+    .await;
+    let _ = approvals::audit_event(
+        &mut tx,
+        &ctx.actor,
+        Some(&node_id_str),
+        "backup.schedule.create",
+        json!({ "schedule_id": id, "name": body.name.trim() }),
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return auth_error_response(auth::AuthError::Unavailable);
+    }
+    json_with_sec_headers(
         StatusCode::CREATED,
-        Json(json!({ "id": id, "next_run_at": next_run })),
+        json!({ "id": id, "next_run_at": next_run }),
     )
 }
 
 async fn list_backup_schedules(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        );
+) -> Response {
+    let (ctx, _) =
+        match approvals::resolve_for_request(&state, &headers, orig_uri.path(), &Method::GET).await
+        {
+            Ok(v) => v,
+            Err(e) => return auth_error_response(e),
+        };
+    if let Err(e) = policy::authorize(
+        &ctx,
+        &policy::Target {
+            kind: policy::TargetKind::BackupSchedule,
+            id: None,
+            node_id: None,
+            env: None,
+            revision: 0,
+        },
+        &policy::Action::ReadBackups,
+    ) {
+        return auth_error_response(e);
     }
     let rows = sqlx::query(
         "SELECT id, node_id, name, interval_secs, params_json, enabled, last_run_at, last_status, next_run_at FROM backup_schedules ORDER BY created_at DESC",
@@ -1150,7 +1558,7 @@ async fn list_backup_schedules(
             })
         })
         .collect();
-    (StatusCode::OK, Json(json!({ "schedules": items })))
+    json_with_sec_headers(StatusCode::OK, json!({ "schedules": items }))
 }
 
 pub fn spawn_backup_scheduler(state: AppState) {
