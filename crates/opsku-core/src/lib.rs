@@ -801,30 +801,38 @@ async fn dispatch_node_rpc(
     let decision = match policy::authorize(&ctx, &target, &action) {
         Ok(d) => d,
         Err(e) => {
-            let _ = approvals::audit_event(
+            if approvals::audit_event(
                 &mut tx,
                 &ctx.actor,
                 Some(&node_id_str),
                 "rpc.denied",
                 json!({ "method": body.method, "dry_run": body.dry_run }),
             )
-            .await;
-            let _ = tx.commit().await;
+            .await
+            .is_err()
+                || tx.commit().await.is_err()
+            {
+                return auth_error_response(auth::AuthError::Unavailable);
+            }
             return auth_error_response(e);
         }
     };
 
     if decision == policy::Decision::RequireProdApproval {
         let Some(ref apr_id) = clean_approval else {
-            let _ = approvals::audit_event(
+            if approvals::audit_event(
                 &mut tx,
                 &ctx.actor,
                 Some(&node_id_str),
                 "rpc.approval_required",
                 json!({ "method": body.method }),
             )
-            .await;
-            let _ = tx.commit().await;
+            .await
+            .is_err()
+                || tx.commit().await.is_err()
+            {
+                return auth_error_response(auth::AuthError::Unavailable);
+            }
             return json_with_sec_headers(
                 StatusCode::PRECONDITION_REQUIRED,
                 serde_json::to_value(RpcResponse::failure(
@@ -853,8 +861,10 @@ async fn dispatch_node_rpc(
         )
         .await
         {
-            let _ = approvals::audit_event(
-                &mut tx,
+            // Roll back partial approval consumption before auditing the denial on a fresh connection.
+            let _ = tx.rollback().await;
+            if approvals::audit_denial(
+                &state,
                 &ctx.actor,
                 Some(&node_id_str),
                 "approval.consume_denied",
@@ -864,8 +874,11 @@ async fn dispatch_node_rpc(
                     "code": err.code,
                 }),
             )
-            .await;
-            let _ = tx.commit().await;
+            .await
+            .is_err()
+            {
+                return auth_error_response(auth::AuthError::Unavailable);
+            }
             let mut res = err.into_response();
             auth::security_headers(&mut res);
             return res;
@@ -921,19 +934,22 @@ async fn dispatch_node_rpc(
     let finished = Utc::now().to_rfc3339();
     let result_json = serde_json::to_string(&resp).unwrap_or_default();
 
-    let _ = sqlx::query(
+    let mut fin_tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(t) => t,
+        Err(_) => return auth_error_response(auth::AuthError::Unavailable),
+    };
+    if sqlx::query(
         "UPDATE operations SET status = ?, result_json = ?, finished_at = ? WHERE id = ?",
     )
     .bind(op_status)
     .bind(&result_json)
     .bind(&finished)
     .bind(&op_id)
-    .execute(&state.db)
-    .await;
-
-    if let Ok(mut conn) = state.db.acquire().await {
-        let _ = approvals::audit_event(
-            &mut conn,
+    .execute(&mut *fin_tx)
+    .await
+    .is_err()
+        || approvals::audit_event(
+            &mut fin_tx,
             &ctx.actor,
             Some(&node_id_str),
             &format!("rpc.{}", body.method),
@@ -944,7 +960,11 @@ async fn dispatch_node_rpc(
                 "ok": resp.ok,
             }),
         )
-        .await;
+        .await
+        .is_err()
+        || fin_tx.commit().await.is_err()
+    {
+        return auth_error_response(auth::AuthError::Unavailable);
     }
 
     json_with_sec_headers(status, serde_json::to_value(resp).expect("serialize"))
@@ -1016,24 +1036,31 @@ async fn node_terminal_ws(
         Ok(d) => d,
         Err(e) => return auth_error_response(e),
     };
+    let clean_apr_id = q
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if decision == policy::Decision::RequireProdApproval && clean_apr_id.is_none() {
+        return json_with_sec_headers(
+            StatusCode::PRECONDITION_REQUIRED,
+            json!({
+                "error": {
+                    "code": "APPROVAL_REQUIRED",
+                    "message": "production terminal requires approved approval_id",
+                    "retryable": false
+                }
+            }),
+        );
+    }
+    // Validate WS upgrade BEFORE consuming approval grant or recording terminal.open.
+    let Ok(ws) = ws else {
+        let _ = tx.rollback().await;
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
+
     if decision == policy::Decision::RequireProdApproval {
-        let Some(apr_id) = q
-            .approval_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return json_with_sec_headers(
-                StatusCode::PRECONDITION_REQUIRED,
-                json!({
-                    "error": {
-                        "code": "APPROVAL_REQUIRED",
-                        "message": "production terminal requires approved approval_id",
-                        "retryable": false
-                    }
-                }),
-            );
-        };
+        let apr_id = clean_apr_id.expect("checked above");
         let op_id = Uuid::new_v4().to_string();
         let node_id_str = node_id.to_string();
         let empty_hash = policy::params_hash(&json!({}));
@@ -1053,6 +1080,23 @@ async fn node_terminal_ws(
         )
         .await
         {
+            let _ = tx.rollback().await;
+            if approvals::audit_denial(
+                &state,
+                &ctx.actor,
+                Some(&node_id_str),
+                "approval.consume_denied",
+                json!({
+                    "approval_id": apr_id,
+                    "method": "node.terminal",
+                    "code": err.code,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return auth_error_response(auth::AuthError::Unavailable);
+            }
             let mut res = err.into_response();
             auth::security_headers(&mut res);
             return res;
@@ -1073,21 +1117,19 @@ async fn node_terminal_ws(
             return auth_error_response(auth::AuthError::Unavailable);
         }
     }
-    let _ = approvals::audit_event(
+    if approvals::audit_event(
         &mut tx,
         &ctx.actor,
         Some(&node_id.to_string()),
         "terminal.open",
         json!({ "env": target.env }),
     )
-    .await;
-    if tx.commit().await.is_err() {
+    .await
+    .is_err()
+        || tx.commit().await.is_err()
+    {
         return auth_error_response(auth::AuthError::Unavailable);
     }
-
-    let Ok(ws) = ws else {
-        return StatusCode::UPGRADE_REQUIRED.into_response();
-    };
     let expected_role = ctx.role.clone();
     ws.max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
@@ -1299,22 +1341,42 @@ async fn node_logs_ws(
     if let Err(e) = policy::authorize(&ctx, &target, &policy::Action::ReadLogs) {
         return auth_error_response(e);
     }
+    let session_guard = if ctx.kind == auth::AuthKind::Session {
+        let Ok(Some(raw_tok)) = auth::session_token(&headers) else {
+            return auth_error_response(auth::AuthError::Unauthorized);
+        };
+        Some((sha256_hex(raw_tok.as_bytes()), ctx.role.clone()))
+    } else {
+        None
+    };
     let Ok(ws) = ws else {
         return StatusCode::UPGRADE_REQUIRED.into_response();
     };
     ws.max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            handle_logs_bridge(socket, state, node_id, q.source, q.target, q.tail)
+            handle_logs_bridge_with_interval(
+                socket,
+                state,
+                node_id,
+                q.source,
+                q.target,
+                q.tail,
+                session_guard,
+                std::time::Duration::from_secs(30),
+            )
         })
 }
 
-async fn handle_logs_bridge(
+#[allow(clippy::too_many_arguments)]
+async fn handle_logs_bridge_with_interval(
     socket: WebSocket,
     state: AppState,
     node_id: Uuid,
     source: String,
     target: String,
     tail: u32,
+    session_guard: Option<(String, String)>,
+    recheck_every: std::time::Duration,
 ) {
     let channel_id = Uuid::new_v4();
     let (mut client_tx, mut client_rx) = socket.split();
@@ -1349,9 +1411,27 @@ async fn handle_logs_bridge(
         }
     });
 
-    while let Some(Ok(msg)) = client_rx.next().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
+    let mut recheck = tokio::time::interval(recheck_every);
+    recheck.tick().await;
+    loop {
+        tokio::select! {
+            _ = recheck.tick(), if session_guard.is_some() => {
+                let (sess_hash, expected_role) = session_guard.as_ref().expect("guard");
+                let Ok(mut conn) = state.db.acquire().await else { break };
+                let ok = matches!(
+                    auth::live_session(&mut conn, sess_hash).await,
+                    Ok(s) if auth::role_rank(&s.user.role) >= 2 && s.user.role == *expected_role
+                );
+                if !ok {
+                    break;
+                }
+            }
+            next_msg = client_rx.next() => {
+                match next_msg {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
         }
     }
 
@@ -1442,7 +1522,9 @@ async fn create_backup_schedule(
             );
         };
         let resource_id = policy::resource_id_for_rpc("backup.run", &body.params, &node_name);
-        let expected_hash = policy::params_hash(&body.params);
+        let schedule_payload =
+            policy::backup_schedule_hash_payload(&body.name, body.interval_secs, &body.params);
+        let expected_hash = policy::params_hash(&schedule_payload);
         if let Err(err) = approvals::consume_approval_in_tx(
             &mut tx,
             &approvals::ApprovalBinding {
@@ -1458,6 +1540,23 @@ async fn create_backup_schedule(
         )
         .await
         {
+            let _ = tx.rollback().await;
+            if approvals::audit_denial(
+                &state,
+                &ctx.actor,
+                Some(&node_id_str),
+                "approval.consume_denied",
+                json!({
+                    "approval_id": apr_id,
+                    "method": "backup.schedule",
+                    "code": err.code,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return auth_error_response(auth::AuthError::Unavailable);
+            }
             let mut res = err.into_response();
             auth::security_headers(&mut res);
             return res;
@@ -1483,7 +1582,7 @@ async fn create_backup_schedule(
             json!({ "error": "failed creating backup schedule (verify node_id)" }),
         );
     }
-    let _ = sqlx::query(
+    if sqlx::query(
         "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at, finished_at) VALUES (?, ?, ?, 'backup.schedule', ?, 0, ?, 'succeeded', ?, ?)",
     )
     .bind(&op_id)
@@ -1494,16 +1593,19 @@ async fn create_backup_schedule(
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
     .execute(&mut *tx)
-    .await;
-    let _ = approvals::audit_event(
-        &mut tx,
-        &ctx.actor,
-        Some(&node_id_str),
-        "backup.schedule.create",
-        json!({ "schedule_id": id, "name": body.name.trim() }),
-    )
-    .await;
-    if tx.commit().await.is_err() {
+    .await
+    .is_err()
+        || approvals::audit_event(
+            &mut tx,
+            &ctx.actor,
+            Some(&node_id_str),
+            "backup.schedule.create",
+            json!({ "schedule_id": id, "name": body.name.trim() }),
+        )
+        .await
+        .is_err()
+        || tx.commit().await.is_err()
+    {
         return auth_error_response(auth::AuthError::Unavailable);
     }
     json_with_sec_headers(
@@ -1550,7 +1652,9 @@ async fn list_backup_schedules(
                 "node_id": r.get::<String, _>("node_id"),
                 "name": r.get::<String, _>("name"),
                 "interval_secs": r.get::<i64, _>("interval_secs"),
-                "params": serde_json::from_str::<serde_json::Value>(r.get("params_json")).unwrap_or(json!({})),
+                "params": serde_json::from_str::<serde_json::Value>(r.get("params_json"))
+                    .map(|v| approvals::sanitize_json_summary(&v))
+                    .unwrap_or(json!({})),
                 "enabled": r.get::<i64, _>("enabled") == 1,
                 "last_run_at": r.get::<Option<String>, _>("last_run_at"),
                 "last_status": r.get::<Option<String>, _>("last_status"),
@@ -1984,5 +2088,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn logs_bridge_closes_and_unsubscribes_on_revoke_or_demotion() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let db = init_db("sqlite::memory:").await.expect("init db");
+        let state = AppState::new(db.clone(), "adm_9xP2mV7qR4tN8wK1zB6cF3yH".into())
+            .with_browser_config("http://127.0.0.1".into(), Vec::new());
+
+        let node_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO nodes (id, name, env, created_at) VALUES (?, 'dev-log', 'dev', ?)",
+        )
+        .bind(node_id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let (agent_tx, mut agent_rx) = mpsc::channel::<Envelope>(16);
+        state.hub.register(node_id, agent_tx).await;
+
+        let user_id = Uuid::new_v4().to_string();
+        let raw_sess = generate_nonce_b64();
+        let sess_hash = sha256_hex(raw_sess.as_bytes());
+        let now_u = Utc::now().timestamp();
+        sqlx::query("INSERT INTO users (id, name, email, role, active) VALUES (?, 'Op', 'op@example.com', 'operator', 1)")
+            .bind(&user_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_sessions (id, token_hash, user_id, credential_revision, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, 1, ?, ?, ?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&sess_hash)
+            .bind(&user_id)
+            .bind(now_u)
+            .bind(now_u)
+            .bind(now_u + 3600)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let st = state.clone();
+        let guard_hash = sess_hash.clone();
+        let router = Router::new().route(
+            "/logs",
+            get(move |ws: WebSocketUpgrade| {
+                let s = st.clone();
+                let h = guard_hash.clone();
+                async move {
+                    ws.on_upgrade(move |socket| {
+                        handle_logs_bridge_with_interval(
+                            socket,
+                            s,
+                            node_id,
+                            "docker".into(),
+                            "web".into(),
+                            10,
+                            Some((h, "operator".into())),
+                            std::time::Duration::from_millis(50),
+                        )
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let req = format!("ws://{addr}/logs").into_client_request().unwrap();
+        let (_ws, _) = connect_async(req).await.expect("connect");
+
+        let sub = tokio::time::timeout(std::time::Duration::from_secs(2), agent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.msg_type, "logs.subscribe");
+
+        // Demote operator -> viewer (triggers credential_revision bump & session revoke)
+        sqlx::query("UPDATE users SET role = 'viewer' WHERE id = ?")
+            .bind(&user_id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let unsub = tokio::time::timeout(std::time::Duration::from_secs(2), agent_rx.recv())
+            .await
+            .expect("expected logs.unsubscribe after demotion")
+            .unwrap();
+        assert_eq!(unsub.msg_type, "logs.unsubscribe");
+
+        srv.abort();
     }
 }

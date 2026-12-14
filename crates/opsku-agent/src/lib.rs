@@ -112,6 +112,53 @@ impl Default for AgentRuntime {
 
 /// Canonicalizes `target` and guarantees it stays strictly under at least one allowed root.
 /// Blocks `..` traversal and symlink escapes.
+fn resolve_future_dir_under(target: &Path, root: &Path) -> Result<PathBuf, String> {
+    if !target.is_absolute() || !root.is_absolute() {
+        return Err("backup paths must be absolute".into());
+    }
+    if target.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err("backup output_dir must not contain traversal segments".into());
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let mut probe = target;
+        let mut tail = Vec::new();
+        while !probe.exists() {
+            let name = probe
+                .file_name()
+                .ok_or_else(|| "invalid output_dir".to_string())?;
+            tail.push(name.to_os_string());
+            probe = probe
+                .parent()
+                .ok_or_else(|| "invalid output_dir".to_string())?;
+        }
+        let canon_anc = std::fs::canonicalize(probe)
+            .map_err(|e| format!("path '{}' cannot be resolved: {e}", probe.display()))?;
+        if !canon_anc.starts_with(&canon_root) {
+            return Err(format!(
+                "path '{}' is outside configured allowed roots",
+                target.display()
+            ));
+        }
+        let mut out = canon_anc;
+        for part in tail.into_iter().rev() {
+            out.push(part);
+        }
+        Ok(out)
+    } else if target.starts_with(root) {
+        Ok(target.to_path_buf())
+    } else {
+        Err(format!(
+            "path '{}' is outside configured allowed roots",
+            target.display()
+        ))
+    }
+}
+
 pub fn safe_resolve_under(target: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
     let canon_target = std::fs::canonicalize(target)
         .map_err(|e| format!("path '{}' cannot be resolved: {e}", target.display()))?;
@@ -478,6 +525,27 @@ async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
         );
     };
 
+    let out_dir = Path::new(&p.output_dir);
+    let planned_dir = match resolve_future_dir_under(out_dir, &cfg.backup_root) {
+        Ok(dir) => dir,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let planned_archive = match p.engine {
+        BackupEngine::Directory => planned_dir.join(format!("dir-{stamp}.tar.gz")),
+        BackupEngine::Postgres => planned_dir.join(format!("pg-{stamp}.sql.gz")),
+        BackupEngine::Mysql => planned_dir.join(format!("mysql-{stamp}.sql.gz")),
+    };
+
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "engine": p.engine,
+            "planned_archive": planned_archive.to_string_lossy(),
+        }));
+    }
+
     if std::fs::create_dir_all(&cfg.backup_root).is_err() {
         return RpcResponse::failure(
             ErrorCode::InternalError,
@@ -485,7 +553,9 @@ async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
             false,
         );
     }
-    let out_dir = Path::new(&p.output_dir);
+    if let Err(msg) = resolve_future_dir_under(out_dir, &cfg.backup_root) {
+        return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false);
+    }
     if std::fs::create_dir_all(out_dir).is_err() {
         return RpcResponse::failure(
             ErrorCode::ValidationFailed,
@@ -497,21 +567,11 @@ async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
         Ok(dir) => dir,
         Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
     };
-
-    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let archive_path = match p.engine {
         BackupEngine::Directory => safe_out_dir.join(format!("dir-{stamp}.tar.gz")),
         BackupEngine::Postgres => safe_out_dir.join(format!("pg-{stamp}.sql.gz")),
         BackupEngine::Mysql => safe_out_dir.join(format!("mysql-{stamp}.sql.gz")),
     };
-
-    if req.dry_run {
-        return RpcResponse::success(json!({
-            "dry_run": true,
-            "engine": p.engine,
-            "planned_archive": archive_path.to_string_lossy(),
-        }));
-    }
 
     match p.engine {
         BackupEngine::Directory => {
@@ -1640,6 +1700,82 @@ node_id = '{}'
 
         assert!(safe_resolve_under(&file_inside, std::slice::from_ref(&base)).is_ok());
         assert!(safe_resolve_under(Path::new("/etc/hosts"), std::slice::from_ref(&base)).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn backup_run_dry_run_does_not_create_dirs_and_rejects_escape() {
+        let base = std::env::temp_dir().join(format!("opsku-bak-dry-{}", Uuid::new_v4()));
+        let backup_root = base.join("backups");
+        let nested_out = backup_root.join("nested");
+        let escape_out = base.join("escape");
+        let cfg = test_cfg(
+            vec![Capability::Observe, Capability::Ops],
+            base.clone(),
+            backup_root.clone(),
+        );
+        let rt = AgentRuntime::default();
+
+        let escape_res = dispatch_rpc(
+            &cfg,
+            &rt,
+            "backup.run",
+            RpcRequest {
+                idempotency_key: "dry-esc".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "engine": "directory",
+                    "target": base.to_string_lossy(),
+                    "output_dir": escape_out.to_string_lossy()
+                }),
+            },
+        )
+        .await;
+        assert!(!escape_res.ok, "escape output_dir must be rejected");
+        assert!(
+            !escape_out.exists(),
+            "escape output_dir must not be created"
+        );
+        assert!(
+            !backup_root.exists(),
+            "backup_root must not be created on dry_run"
+        );
+
+        let ok_dry = dispatch_rpc(
+            &cfg,
+            &rt,
+            "backup.run",
+            RpcRequest {
+                idempotency_key: "dry-ok".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "engine": "directory",
+                    "target": base.to_string_lossy(),
+                    "output_dir": nested_out.to_string_lossy()
+                }),
+            },
+        )
+        .await;
+        assert!(
+            ok_dry.ok,
+            "valid dry_run should succeed: {:?}",
+            ok_dry.error
+        );
+        assert!(
+            !backup_root.exists(),
+            "backup_root must not be created on dry_run"
+        );
+        assert!(
+            !nested_out.exists(),
+            "nested_out must not be created on dry_run"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -5,8 +5,8 @@ use crate::{
         security_headers, single_header, write_token_hash,
     },
     policy::{
-        Action, Target, TargetKind, action_scope_for_rpc, authorize, params_hash,
-        resource_id_for_rpc,
+        Action, Decision, Target, TargetKind, action_scope_for_rpc, authorize,
+        backup_schedule_hash_payload, params_hash, resource_id_for_rpc,
     },
 };
 use axum::{
@@ -188,16 +188,15 @@ pub(crate) async fn audit_event(
     Ok(())
 }
 
-async fn audit_denial(
+pub(crate) async fn audit_denial(
     state: &AppState,
     actor: &str,
     node_id: Option<&str>,
     action: &str,
     metadata: Value,
-) {
-    if let Ok(mut conn) = state.db.acquire().await {
-        let _ = audit_event(&mut conn, actor, node_id, action, metadata).await;
-    }
+) -> Result<(), AuthError> {
+    let mut conn = state.db.acquire().await?;
+    audit_event(&mut conn, actor, node_id, action, metadata).await
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -515,10 +514,19 @@ async fn list_action_requests(
             let params_summary = serde_json::from_str::<Value>(&params_raw)
                 .map(|v| sanitize_json_summary(&v))
                 .unwrap_or_else(|_| json!({}));
+            let requester_user_id: Option<String> = r.get("requester_user_id");
+            let can_see_approval_id = (ctx.kind == AuthKind::Session && ctx.role == "admin")
+                || (ctx.user_id.is_some()
+                    && requester_user_id.as_deref() == ctx.user_id.as_deref());
+            let approval_id = if can_see_approval_id {
+                r.get::<Option<String>, _>("approval_id")
+            } else {
+                None
+            };
             json!({
                 "id": r.get::<String, _>("id"),
                 "requester_actor": r.get::<String, _>("requester_actor"),
-                "requester_user_id": r.get::<Option<String>, _>("requester_user_id"),
+                "requester_user_id": requester_user_id,
                 "node_id": r.get::<Option<String>, _>("node_id"),
                 "node_name": r.get::<Option<String>, _>("node_name"),
                 "node_env": r.get::<Option<String>, _>("node_env"),
@@ -533,7 +541,7 @@ async fn list_action_requests(
                 "rejected_reason": r.get::<Option<String>, _>("rejected_reason"),
                 "expires_at": r.get::<i64, _>("expires_at"),
                 "created_at": created_at,
-                "approval_id": r.get::<Option<String>, _>("approval_id"),
+                "approval_id": approval_id,
                 "issued_by_actor": r.get::<Option<String>, _>("issued_by_actor"),
                 "approval_expires_at": r.get::<Option<i64>, _>("approval_expires_at"),
                 "approval_consumed_at": r.get::<Option<i64>, _>("approval_consumed_at"),
@@ -592,12 +600,53 @@ async fn create_action_request(
             node_name.clone(),
             json!({}),
         ),
-        "backup.schedule" => (
-            Action::CreateBackupSchedule,
-            "backup.schedule".to_string(),
-            resource_id_for_rpc("backup.run", &input.params, &node_name),
-            input.params.clone(),
-        ),
+        "backup.schedule" => {
+            let Some(name) = input
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            else {
+                return Err(PolicyError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_SCHEDULE",
+                    "backup.schedule request requires valid params.name",
+                ));
+            };
+            let Some(interval_secs) = input
+                .params
+                .get("interval_secs")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 300)
+            else {
+                return Err(PolicyError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_SCHEDULE",
+                    "backup.schedule request requires params.interval_secs >= 300",
+                ));
+            };
+            let inner = input.params.get("params").cloned().ok_or_else(|| {
+                PolicyError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_SCHEDULE",
+                    "backup.schedule request requires params.params object",
+                )
+            })?;
+            if !inner.is_object() {
+                return Err(PolicyError::new(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_SCHEDULE",
+                    "backup.schedule params.params must be an object",
+                ));
+            }
+            (
+                Action::CreateBackupSchedule,
+                "backup.schedule".to_string(),
+                resource_id_for_rpc("backup.run", &inner, &node_name),
+                backup_schedule_hash_payload(name, interval_secs, &inner),
+            )
+        }
         other => (
             Action::DispatchRpc {
                 method: other.to_string(),
@@ -610,7 +659,14 @@ async fn create_action_request(
         ),
     };
 
-    authorize(&ctx, &target, &action)?;
+    let decision = authorize(&ctx, &target, &action)?;
+    if decision != Decision::RequireProdApproval {
+        return Err(PolicyError::new(
+            StatusCode::BAD_REQUEST,
+            "APPROVAL_NOT_REQUIRED",
+            "only production actions requiring approval can be requested",
+        ));
+    }
 
     let now = Utc::now().timestamp();
     let expires_at = now + ACTION_REQUEST_TTL_SECS;
@@ -799,7 +855,7 @@ async fn create_approval(
             "approval.denied",
             json!({ "request_id": input.request_id, "reason": "not_human_admin" }),
         )
-        .await;
+        .await?;
         return Err(err.into());
     }
 

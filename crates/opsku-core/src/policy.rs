@@ -69,7 +69,6 @@ pub fn is_dry_run_safe_rpc(method: &str) -> bool {
         "docker.compose_apply"
             | "docker.compose_lint"
             | "docker.safe_pull"
-            | "backup.run"
             | "backup.restore"
             | "agent.self_update"
             | "fw.allow_temp"
@@ -138,6 +137,14 @@ pub fn canonicalize_json(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
         other => other.clone(),
     }
+}
+
+pub fn backup_schedule_hash_payload(name: &str, interval_secs: i64, params: &Value) -> Value {
+    serde_json::json!({
+        "name": name.trim(),
+        "interval_secs": interval_secs,
+        "params": params,
+    })
 }
 
 pub fn params_hash(params: &Value) -> String {

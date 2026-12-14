@@ -1126,3 +1126,544 @@ async fn reject_request_and_read_audit_operations() {
     let ops_json = read_json(ops_res).await;
     assert!(ops_json["operations"].is_array());
 }
+
+#[tokio::test]
+async fn backup_run_dry_run_requires_approval_on_prod() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let prod_node = create_node(&env, "prod-bak-dry", "prod").await;
+    let dispatch_counter = spawn_mock_agent(&env, prod_node).await;
+
+    let res = send(
+        &env.app,
+        Request::post(format!("/opsku/api/v1/nodes/{prod_node}/rpc"))
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "method": "backup.run",
+                    "dry_run": true,
+                    "params": {
+                        "engine": "directory",
+                        "target": "/opt/data",
+                        "output_dir": "/var/backups/opsku"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(dispatch_counter.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consume_approval_failure_rolls_back_and_keeps_grant_unused() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let (_a2_id, a2_cookie, a2_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Admin Two",
+        "admin2@example.com",
+        "admin",
+        false,
+    )
+    .await;
+    let prod_node = create_node(&env, "prod-rb", "prod").await;
+    let dispatch_counter = spawn_mock_agent(&env, prod_node).await;
+    let params = json!({ "project": "app", "compose_file": "/opt/app/compose.yml" });
+
+    let (rs, rb) = create_action_request(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        prod_node,
+        "docker.compose_apply",
+        params.clone(),
+        "deploy with rollback check",
+    )
+    .await;
+    assert_eq!(rs, StatusCode::CREATED);
+    let (_, ab) = approve_request(
+        &env,
+        &a2_cookie,
+        &a2_csrf,
+        rb["request_id"].as_str().unwrap(),
+        rb["resource_id"].as_str().unwrap(),
+        "approved for rollback check",
+    )
+    .await;
+    let grant_id = ab["approval_id"].as_str().unwrap().to_string();
+
+    // Force UPDATE action_requests to abort AFTER UPDATE approvals succeeded.
+    sqlx::query(
+        "CREATE TRIGGER fail_mark_executed BEFORE UPDATE OF status ON action_requests
+         WHEN NEW.status = 'executed'
+         BEGIN SELECT RAISE(ABORT, 'simulated failure'); END",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let res = send(
+        &env.app,
+        Request::post(format!("/opsku/api/v1/nodes/{prod_node}/rpc"))
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "method": "docker.compose_apply",
+                    "idempotency_key": "rb-fail-1",
+                    "approval_id": grant_id,
+                    "params": params
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(res.status().is_server_error() || res.status() == StatusCode::CONFLICT);
+    assert_eq!(dispatch_counter.load(Ordering::SeqCst), 0);
+
+    let consumed_at: Option<i64> =
+        sqlx::query_scalar("SELECT consumed_at FROM approvals WHERE id = ?")
+            .bind(&grant_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        consumed_at.is_none(),
+        "grant must remain unconsumed after tx rollback"
+    );
+
+    let denied_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE action = 'approval.consume_denied'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        denied_audit >= 1,
+        "denial must be audited on separate connection"
+    );
+}
+
+#[tokio::test]
+async fn backup_schedule_binds_name_interval_and_sanitizes_viewer_read() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let (_a2_id, a2_cookie, a2_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Admin Two",
+        "admin2@example.com",
+        "admin",
+        false,
+    )
+    .await;
+    let (_v_id, v_cookie, _v_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Viewer",
+        "viewer@example.com",
+        "viewer",
+        false,
+    )
+    .await;
+    let prod_node = create_node(&env, "prod-sched", "prod").await;
+    let inner = json!({
+        "engine": "directory",
+        "target": "/opt/app",
+        "output_dir": "/var/backups/opsku",
+        "db_password": "super-secret-password",
+        "api_token": "tok_secret_value"
+    });
+    let (rs, rb) = create_action_request(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        prod_node,
+        "backup.schedule",
+        json!({
+            "name": "nightly-prod",
+            "interval_secs": 86400,
+            "params": inner
+        }),
+        "daily prod backup",
+    )
+    .await;
+    assert_eq!(rs, StatusCode::CREATED);
+    let (_, ab) = approve_request(
+        &env,
+        &a2_cookie,
+        &a2_csrf,
+        rb["request_id"].as_str().unwrap(),
+        rb["resource_id"].as_str().unwrap(),
+        "approved daily schedule",
+    )
+    .await;
+    let grant_id = ab["approval_id"].as_str().unwrap().to_string();
+
+    // Tampering interval_secs (86400 -> 300) MUST fail 409
+    let tamper_interval = send(
+        &env.app,
+        Request::post("/opsku/api/v1/backups/schedules")
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "node_id": prod_node,
+                    "name": "nightly-prod",
+                    "interval_secs": 300,
+                    "approval_id": grant_id,
+                    "params": inner
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tamper_interval.status(), StatusCode::CONFLICT);
+
+    // Tampering name MUST fail 409
+    let tamper_name = send(
+        &env.app,
+        Request::post("/opsku/api/v1/backups/schedules")
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "node_id": prod_node,
+                    "name": "other-schedule",
+                    "interval_secs": 86400,
+                    "approval_id": grant_id,
+                    "params": inner
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tamper_name.status(), StatusCode::CONFLICT);
+
+    // Exact match succeeds 201
+    let ok_create = send(
+        &env.app,
+        Request::post("/opsku/api/v1/backups/schedules")
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "node_id": prod_node,
+                    "name": "nightly-prod",
+                    "interval_secs": 86400,
+                    "approval_id": grant_id,
+                    "params": inner
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ok_create.status(), StatusCode::CREATED);
+
+    // Viewer reading schedules MUST see redacted secrets
+    let list_res = send(
+        &env.app,
+        Request::get("/opsku/api/v1/backups/schedules")
+            .header("cookie", &v_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let body = read_json(list_res).await;
+    let sched_params = &body["schedules"][0]["params"];
+    assert_eq!(sched_params["db_password"], "[REDACTED]");
+    assert_eq!(sched_params["api_token"], "[REDACTED]");
+}
+
+#[tokio::test]
+async fn terminal_non_ws_get_does_not_consume_prod_grant() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let (a2_id, _a2_cookie, _a2_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Admin Two",
+        "admin2@example.com",
+        "admin",
+        true,
+    )
+    .await;
+    sqlx::query("UPDATE users SET allow_shell = 1 WHERE id = ?")
+        .bind(&a2_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    // Re-login after allow_shell update (credential_revision bumped)
+    let (a2_cookie, a2_csrf) = login_and_reauth(&env, "admin2@example.com", PASSWORD).await;
+    let prod_node = create_node(&env, "prod-term", "prod").await;
+
+    let (rs, rb) = create_action_request(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        prod_node,
+        "node.terminal",
+        json!({}),
+        "emergency shell",
+    )
+    .await;
+    assert_eq!(rs, StatusCode::CREATED);
+    let (_, ab) = approve_request(
+        &env,
+        &a2_cookie,
+        &a2_csrf,
+        rb["request_id"].as_str().unwrap(),
+        rb["resource_id"].as_str().unwrap(),
+        "approved shell",
+    )
+    .await;
+    let grant_id = ab["approval_id"].as_str().unwrap().to_string();
+
+    // Plain HTTP GET without WS upgrade MUST return 426 and NOT consume grant or log terminal.open
+    let res = send(
+        &env.app,
+        Request::get(format!(
+            "/opsku/api/v1/nodes/{prod_node}/terminal?approval_id={grant_id}"
+        ))
+        .header("origin", ORIGIN)
+        .header("cookie", &a2_cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
+
+    let consumed_at: Option<i64> =
+        sqlx::query_scalar("SELECT consumed_at FROM approvals WHERE id = ?")
+            .bind(&grant_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        consumed_at.is_none(),
+        "non-WS GET must not burn terminal approval"
+    );
+
+    let term_audits: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'terminal.open'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(term_audits, 0, "non-WS GET must not audit terminal.open");
+    let _ = a2_csrf;
+}
+
+#[tokio::test]
+async fn audit_failure_rolls_back_backup_schedule_mutation() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let dev_node = create_node(&env, "dev-audit-rb", "dev").await;
+
+    sqlx::query(
+        "CREATE TRIGGER reject_sched_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action = 'backup.schedule.create'
+         BEGIN SELECT RAISE(ABORT, 'audit down'); END",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let res = send(
+        &env.app,
+        Request::post("/opsku/api/v1/backups/schedules")
+            .header("origin", ORIGIN)
+            .header("cookie", &a1_cookie)
+            .header("x-opsku-csrf", &a1_csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "node_id": dev_node,
+                    "name": "should-rollback",
+                    "interval_secs": 3600,
+                    "params": { "engine": "directory", "target": "/opt/a", "output_dir": "/var/backups" }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_schedules")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "schedule insert must roll back when audit fails");
+}
+
+#[tokio::test]
+async fn viewer_cannot_read_raw_approval_id_and_non_prod_requests_rejected() {
+    let env = setup().await;
+    let (_a1_id, a1_cookie, a1_csrf) =
+        bootstrap_admin(&env, "Admin One", "admin1@example.com").await;
+    let (_a2_id, a2_cookie, a2_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Admin Two",
+        "admin2@example.com",
+        "admin",
+        false,
+    )
+    .await;
+    let (_op_id, op_cookie, op_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Operator",
+        "op@example.com",
+        "operator",
+        false,
+    )
+    .await;
+    let (_v_id, v_cookie, v_csrf) = create_user_and_login(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        "Viewer",
+        "viewer@example.com",
+        "viewer",
+        false,
+    )
+    .await;
+
+    let dev_node = create_node(&env, "dev-req", "dev").await;
+    let prod_node = create_node(&env, "prod-req", "prod").await;
+
+    // Finding #9: viewer cannot propose read RPC; operator cannot propose dev action; admin cannot propose prod read RPC
+    let (v_read_s, _) = create_action_request(
+        &env,
+        &v_cookie,
+        &v_csrf,
+        prod_node,
+        "sys.snapshot",
+        json!({}),
+        "viewer read try",
+    )
+    .await;
+    assert!(matches!(
+        v_read_s,
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+    ));
+
+    let (op_dev_s, _) = create_action_request(
+        &env,
+        &op_cookie,
+        &op_csrf,
+        dev_node,
+        "svc.action",
+        json!({ "unit": "nginx", "action": "restart" }),
+        "dev restart try",
+    )
+    .await;
+    assert_eq!(op_dev_s, StatusCode::BAD_REQUEST);
+
+    let (adm_read_s, _) = create_action_request(
+        &env,
+        &a1_cookie,
+        &a1_csrf,
+        prod_node,
+        "sys.snapshot",
+        json!({}),
+        "prod read try",
+    )
+    .await;
+    assert_eq!(adm_read_s, StatusCode::BAD_REQUEST);
+
+    // Valid prod proposal by operator, approved by admin2
+    let (ok_s, ok_b) = create_action_request(
+        &env,
+        &op_cookie,
+        &op_csrf,
+        prod_node,
+        "svc.action",
+        json!({ "unit": "nginx", "action": "restart" }),
+        "prod nginx restart",
+    )
+    .await;
+    assert_eq!(ok_s, StatusCode::CREATED);
+    let (_, ab) = approve_request(
+        &env,
+        &a2_cookie,
+        &a2_csrf,
+        ok_b["request_id"].as_str().unwrap(),
+        ok_b["resource_id"].as_str().unwrap(),
+        "approved restart",
+    )
+    .await;
+    let real_grant = ab["approval_id"].as_str().unwrap();
+
+    // Finding #8: viewer cannot see raw approval_id; requester (operator) and admin CAN see it
+    let v_list = read_json(
+        send(
+            &env.app,
+            Request::get("/opsku/api/v1/action-requests?limit=20")
+                .header("cookie", &v_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert!(v_list["action_requests"][0]["approval_id"].is_null());
+
+    let op_list = read_json(
+        send(
+            &env.app,
+            Request::get("/opsku/api/v1/action-requests?limit=20")
+                .header("cookie", &op_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(op_list["action_requests"][0]["approval_id"], real_grant);
+
+    let adm_list = read_json(
+        send(
+            &env.app,
+            Request::get("/opsku/api/v1/action-requests?limit=20")
+                .header("cookie", &a1_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(adm_list["action_requests"][0]["approval_id"], real_grant);
+}
