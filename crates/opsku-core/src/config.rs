@@ -1,5 +1,9 @@
+use ipnet::IpNet;
 use std::net::SocketAddr;
 use thiserror::Error;
+use url::Url;
+
+pub const DEFAULT_ORIGIN: &str = "https://busyratech.web.id";
 
 const FORBIDDEN_PLACEHOLDERS: &[&str] = &[
     "changeme",
@@ -24,6 +28,10 @@ pub enum ConfigError {
     PublicBindNotAllowed(SocketAddr),
     #[error("invalid OPSKU_BASE_PATH: {0}")]
     InvalidBasePath(String),
+    #[error("invalid OPSKU_PUBLIC_ORIGIN (expected canonical HTTPS origin; HTTP only on loopback)")]
+    InvalidOrigin,
+    #[error("invalid OPSKU_TRUSTED_PROXY_CIDRS (expected exact proxy hosts as /32 or /128)")]
+    InvalidProxy,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +41,8 @@ pub struct CoreConfig {
     pub signing_key: String,
     pub admin_token: String,
     pub base_path: String,
+    pub public_origin: String,
+    pub trusted_proxy_cidrs: Vec<IpNet>,
 }
 
 fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
@@ -90,7 +100,43 @@ impl CoreConfig {
             return Err(ConfigError::InvalidBasePath(base_raw));
         };
 
+        let proxies = lookup("OPSKU_TRUSTED_PROXY_CIDRS").unwrap_or_default();
+        let mut trusted_proxy_cidrs = Vec::new();
+        if !proxies.is_empty() {
+            for raw in proxies.split(',') {
+                let net = raw
+                    .trim()
+                    .parse::<IpNet>()
+                    .map_err(|_| ConfigError::InvalidProxy)?;
+                if net.prefix_len() != net.max_prefix_len()
+                    || net.addr().is_unspecified()
+                    || net.addr().is_multicast()
+                {
+                    return Err(ConfigError::InvalidProxy);
+                }
+                trusted_proxy_cidrs.push(net);
+            }
+        }
+        let public_origin = lookup("OPSKU_PUBLIC_ORIGIN").unwrap_or_else(|| DEFAULT_ORIGIN.into());
+        let url = Url::parse(&public_origin).map_err(|_| ConfigError::InvalidOrigin)?;
+        let local_http = url.scheme() == "http"
+            && bind_addr.ip().is_loopback()
+            && trusted_proxy_cidrs.is_empty()
+            && match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+        if url.origin().ascii_serialization() != public_origin
+            || public_origin.contains('*')
+            || (url.scheme() != "https" && !local_http)
+        {
+            return Err(ConfigError::InvalidOrigin);
+        }
+
         Ok(Self {
+            public_origin,
+            trusted_proxy_cidrs,
             bind_addr,
             database_url,
             signing_key,

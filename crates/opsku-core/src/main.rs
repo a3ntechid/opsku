@@ -1,11 +1,12 @@
 use opsku_core::{
-    AppState, build_router_with_base, config::CoreConfig, init_db, spawn_backup_scheduler,
+    AppState, auth, build_router_with_base, config::CoreConfig, init_db, spawn_backup_scheduler,
 };
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
@@ -17,11 +18,28 @@ async fn main() {
         }
     };
 
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() && (args.len() != 1 || args[0] != "setup-code") {
+        eprintln!("usage: opsku-core [setup-code]");
+        std::process::exit(2);
+    }
     let db = init_db(&cfg.database_url)
         .await
         .expect("failed to initialize opsku-core database");
 
-    let state = AppState::new(db, cfg.admin_token);
+    if !args.is_empty() {
+        match auth::issue_setup_code(&db).await {
+            Ok(code) => println!("{code}"),
+            Err(_) => {
+                eprintln!("setup code unavailable: check database or initialization status");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let state = AppState::new(db, cfg.admin_token)
+        .with_browser_config(cfg.public_origin, cfg.trusted_proxy_cidrs);
     spawn_backup_scheduler(state.clone());
     let app = build_router_with_base(state, &cfg.base_path);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
@@ -29,7 +47,10 @@ async fn main() {
         .expect("failed to bind listener");
 
     tracing::info!(addr = %cfg.bind_addr, base_path = %cfg.base_path, "opsku-core listening");
-    axum::serve(listener, app)
-        .await
-        .expect("opsku-core server exited with error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("opsku-core server exited with error");
 }

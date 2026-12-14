@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod config;
 
 use axum::{
@@ -22,7 +23,10 @@ use opsku_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+};
 use std::{collections::HashMap, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -33,6 +37,8 @@ pub struct AppState {
     pub db: SqlitePool,
     pub admin_token: String,
     pub hub: Arc<AgentHub>,
+    public_origin: String,
+    trusted_proxy_cidrs: Vec<ipnet::IpNet>,
 }
 
 impl AppState {
@@ -41,7 +47,15 @@ impl AppState {
             db,
             admin_token,
             hub: Arc::new(AgentHub::default()),
+            public_origin: config::DEFAULT_ORIGIN.into(),
+            trusted_proxy_cidrs: Vec::new(),
         }
+    }
+
+    pub fn with_browser_config(mut self, origin: String, proxies: Vec<ipnet::IpNet>) -> Self {
+        self.public_origin = origin;
+        self.trusted_proxy_cidrs = proxies;
+        self
     }
 }
 
@@ -162,8 +176,43 @@ impl AgentHub {
 }
 
 pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let pool = SqlitePool::connect(database_url).await?;
+    let options = database_url
+        .parse::<SqliteConnectOptions>()?
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .foreign_keys(true)
+        // REPLACE must not bypass the last-admin DELETE trigger.
+        .pragma("recursive_triggers", "ON");
+    const CHECK_CONNECTION: &str = "SELECT
+        (file = '' OR (SELECT journal_mode FROM pragma_journal_mode) = 'wal')
+        AND (SELECT timeout FROM pragma_busy_timeout) = 5000
+        AND (SELECT foreign_keys FROM pragma_foreign_keys) = 1
+        AND (SELECT recursive_triggers FROM pragma_recursive_triggers) = 1
+        FROM pragma_database_list WHERE name = 'main'";
+    let pool = SqlitePoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                let valid: bool = sqlx::query_scalar(CHECK_CONNECTION).fetch_one(conn).await?;
+                if !valid {
+                    return Err(sqlx::Error::Protocol(
+                        "unsafe SQLite connection settings".into(),
+                    ));
+                }
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
+    if sqlx::query("PRAGMA foreign_key_check")
+        .fetch_optional(&pool)
+        .await?
+        .is_some()
+    {
+        return Err(sqlx::Error::Protocol(
+            "SQLite foreign key check failed".into(),
+        ));
+    }
     Ok(pool)
 }
 
@@ -192,7 +241,7 @@ pub fn build_router(state: AppState) -> Router {
 
 pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let trimmed = base_path.trim().trim_matches('/');
-    let root = core_routes(state.clone());
+    let root = core_routes(state.clone()).nest("/opsku/api/v1/auth", auth::routes(state.clone()));
     if trimmed.is_empty() {
         return root;
     }
@@ -203,13 +252,25 @@ pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
 }
 
 fn check_admin_auth(headers: &HeaderMap, expected: &str) -> bool {
-    let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+    if !matches!(auth::session_token(headers), Ok(None)) || expected.is_empty() {
+        return false;
+    }
+    let Some(val) = auth::single_header(headers, "authorization") else {
         return false;
     };
     let Some(token) = val.strip_prefix("Bearer ") else {
         return false;
     };
     token.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+fn check_machine_ws(headers: &HeaderMap, expected: &str, legacy: Option<&str>) -> bool {
+    if headers.contains_key("authorization") {
+        return check_admin_auth(headers, expected);
+    }
+    !expected.is_empty()
+        && matches!(auth::session_token(headers), Ok(None))
+        && legacy.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
 }
 
 async fn index_ui() -> Html<&'static str> {
@@ -473,7 +534,7 @@ struct DispatchRpcBody {
     method: String,
     #[serde(default)]
     idempotency_key: Option<String>,
-    #[serde(default = "default_actor")]
+    #[serde(skip_deserializing, default = "default_actor")]
     actor: String,
     #[serde(default)]
     dry_run: bool,
@@ -486,7 +547,7 @@ struct DispatchRpcBody {
 }
 
 fn default_actor() -> String {
-    "admin".to_string()
+    "system".to_string()
 }
 
 fn default_timeout_ms() -> u64 {
@@ -641,11 +702,7 @@ async fn node_terminal_ws(
     Query(q): Query<TokenQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
-    let authed = check_admin_auth(&headers, &state.admin_token)
-        || q.token
-            .as_deref()
-            .is_some_and(|t| bool::from(t.as_bytes().ct_eq(state.admin_token.as_bytes())));
-    if !authed {
+    if !check_machine_ws(&headers, &state.admin_token, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(ws) = ws else {
@@ -785,11 +842,7 @@ async fn node_logs_ws(
     Query(q): Query<LogsWsQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
-    let authed = check_admin_auth(&headers, &state.admin_token)
-        || q.token
-            .as_deref()
-            .is_some_and(|t| bool::from(t.as_bytes().ct_eq(state.admin_token.as_bytes())));
-    if !authed {
+    if !check_machine_ws(&headers, &state.admin_token, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if !matches!(q.source.as_str(), "docker" | "systemd") || !is_valid_safe_name(&q.target) {
