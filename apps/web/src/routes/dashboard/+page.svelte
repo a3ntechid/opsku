@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { Server, RefreshCw, Activity, ShieldAlert } from '@lucide/svelte';
-	import { api, ApiError, type NodeSummary } from '$lib/api';
+	import { api, ApiError, type DiskUsage, type NodeSummary } from '$lib/api';
 
 	let nodes = $state<NodeSummary[]>([]);
 	let loading = $state(true);
@@ -46,8 +46,36 @@
 	}
 
 	function formatRam(used: number | null | undefined, total: number | null | undefined): string {
-		if (typeof used !== 'number' || typeof total !== 'number' || total <= 0) return '—';
+		if (
+			typeof used !== 'number' ||
+			!Number.isFinite(used) ||
+			typeof total !== 'number' ||
+			!Number.isFinite(total) ||
+			total <= 0
+		) {
+			return '—';
+		}
 		return `${Math.round(used)} / ${Math.round(total)} MB`;
+	}
+
+	function formatDisk(disks: DiskUsage[] | null | undefined): string {
+		if (!Array.isArray(disks) || disks.length === 0) return '—';
+		const valid = disks.filter(
+			(d) =>
+				typeof d?.used_gb === 'number' &&
+				Number.isFinite(d.used_gb) &&
+				typeof d?.total_gb === 'number' &&
+				Number.isFinite(d.total_gb) &&
+				d.total_gb > 0
+		);
+		if (valid.length === 0) return '—';
+		const rootDisk = valid.find((d) => d.mount === '/');
+		const target =
+			rootDisk ??
+			valid.reduce((best, cur) =>
+				cur.used_gb / cur.total_gb > best.used_gb / best.total_gb ? cur : best
+			);
+		return `${((target.used_gb / target.total_gb) * 100).toFixed(1)}%`;
 	}
 
 	function formatSeen(raw: string | null): string {
@@ -180,13 +208,13 @@
 							<div>
 								<dt class="text-muted-foreground">RAM</dt>
 								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
-									{formatRam(node.last_metrics?.memory_used_mb, node.last_metrics?.memory_total_mb)}
+									{formatRam(node.last_metrics?.mem_used_mb, node.last_metrics?.mem_total_mb)}
 								</dd>
 							</div>
 							<div>
 								<dt class="text-muted-foreground">Disk</dt>
 								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
-									{formatPct(node.last_metrics?.disk_used_pct)}
+									{formatDisk(node.last_metrics?.disks)}
 								</dd>
 							</div>
 						</dl>

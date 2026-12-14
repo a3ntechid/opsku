@@ -81,6 +81,12 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 	return payload as T;
 }
 
+export interface DiskUsage {
+	mount: string;
+	used_gb: number;
+	total_gb: number;
+}
+
 export interface NodeSummary {
 	id: string;
 	name: string;
@@ -92,9 +98,11 @@ export interface NodeSummary {
 	last_seen_at: string | null;
 	last_metrics: {
 		cpu_pct?: number | null;
-		memory_used_mb?: number | null;
-		memory_total_mb?: number | null;
-		disk_used_pct?: number | null;
+		load_avg?: [number, number, number] | null;
+		mem_used_mb?: number | null;
+		mem_total_mb?: number | null;
+		disks?: DiskUsage[] | null;
+		uptime_sec?: number | null;
 	} | null;
 }
 

@@ -512,6 +512,33 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
     let created_json: Value = created.json().await.unwrap();
     let node_id = created_json["node_id"].as_str().unwrap();
 
+    // Seed realistic opsku_protocol::MetricsTick payload on the node
+    let metrics_tick = opsku_protocol::MetricsTick {
+        cpu_pct: 23.5,
+        load_avg: [0.42, 0.35, 0.28],
+        mem_used_mb: 1536,
+        mem_total_mb: 4096,
+        disks: vec![
+            opsku_protocol::DiskUsage {
+                mount: "/".into(),
+                used_gb: 18.5,
+                total_gb: 50.0,
+            },
+            opsku_protocol::DiskUsage {
+                mount: "/data".into(),
+                used_gb: 40.0,
+                total_gb: 100.0,
+            },
+        ],
+        uptime_sec: 86_400,
+    };
+    sqlx::query("UPDATE nodes SET status = 'online', last_metrics_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&metrics_tick).unwrap())
+        .bind(node_id)
+        .execute(&db)
+        .await
+        .unwrap();
+
     // Bootstrap and login as human admin
     let session_cookie = bootstrap_and_login(core_addr, &db).await;
 
@@ -534,6 +561,13 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
     let nodes = body["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0]["name"], "node-alpha");
+    assert_eq!(nodes[0]["last_metrics"]["mem_used_mb"], 1536);
+    assert_eq!(nodes[0]["last_metrics"]["mem_total_mb"], 4096);
+    let disks = nodes[0]["last_metrics"]["disks"].as_array().unwrap();
+    assert_eq!(disks.len(), 2);
+    assert_eq!(disks[0]["mount"], "/");
+    assert_eq!(disks[0]["used_gb"], 18.5);
+    assert_eq!(disks[0]["total_gb"], 50.0);
     assert!(nodes[0].get("enrollment_token").is_none());
     assert!(nodes[0].get("pubkey").is_none());
 
