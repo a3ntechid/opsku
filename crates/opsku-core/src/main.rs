@@ -1,5 +1,5 @@
 use opsku_core::{
-    AppState, auth, build_router_with_base, config::CoreConfig, init_db, spawn_backup_scheduler,
+    AppState, auth, build_router_with_config, config::CoreConfig, init_db, spawn_backup_scheduler,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -38,12 +38,12 @@ async fn main() {
         return;
     }
 
-    let state = AppState::new(db, cfg.admin_token)
-        .with_browser_config(cfg.public_origin, cfg.trusted_proxy_cidrs)
-        .with_security_config(&cfg.signing_key, cfg.sso)
+    let state = AppState::new(db, cfg.admin_token.clone())
+        .with_browser_config(cfg.public_origin.clone(), cfg.trusted_proxy_cidrs.clone())
+        .with_security_config(&cfg.signing_key, cfg.sso.clone())
         .expect("failed to initialize security configuration");
     spawn_backup_scheduler(state.clone());
-    let app = build_router_with_base(state, &cfg.base_path);
+    let app = build_router_with_config(state, &cfg);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .expect("failed to bind listener");

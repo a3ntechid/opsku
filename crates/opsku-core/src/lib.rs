@@ -3,16 +3,17 @@ pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod sso;
+pub mod web;
 
 use axum::{
     Json, Router,
     extract::{
-        Path as AxumPath, Query, State,
+        OriginalUri, Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
-    routing::{get, post},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{any, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
@@ -233,9 +234,8 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-fn core_routes(state: AppState) -> Router {
+fn core_api_routes(state: AppState) -> Router {
     Router::new()
-        .route("/", get(index_ui))
         .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/health", get(health))
         .route("/api/v1/agent/enroll", post(enroll_agent))
@@ -252,23 +252,80 @@ fn core_routes(state: AppState) -> Router {
         .with_state(state)
 }
 
+async fn api_not_found() -> Response {
+    let mut res = (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    res
+}
+
+pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {
+    let trimmed = cfg.base_path.trim().trim_matches('/');
+    let mut router = Router::new()
+        .route("/", get(index_ui))
+        .merge(core_api_routes(state.clone()))
+        .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
+        .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
+        .nest("/opsku/api/v1", accounts::routes(state.clone()))
+        .nest("/opsku", core_api_routes(state.clone()))
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .route("/opsku/api", any(api_not_found))
+        .route("/opsku/api/{*rest}", any(api_not_found));
+
+    if !trimmed.is_empty() && trimmed != "opsku" {
+        let prefix = format!("/{trimmed}");
+        let slash_prefix = format!("{prefix}/");
+        router = router
+            .nest(&prefix, core_api_routes(state.clone()))
+            .route(&prefix, get(index_ui))
+            .route(&slash_prefix, get(index_ui))
+            .route(&format!("{prefix}/api"), any(api_not_found))
+            .route(&format!("{prefix}/api/{{*rest}}"), any(api_not_found));
+    }
+
+    router.merge(web::routes(cfg).with_state(state))
+}
+
 pub fn build_router(state: AppState) -> Router {
     build_router_with_base(state, "")
 }
 
 pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let trimmed = base_path.trim().trim_matches('/');
-    let root = core_routes(state.clone())
+    let mut router = Router::new()
+        .route("/", get(index_ui))
+        .merge(core_api_routes(state.clone()))
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
-        .nest("/opsku/api/v1", accounts::routes(state.clone()));
-    if trimmed.is_empty() {
-        return root;
+        .nest("/opsku/api/v1", accounts::routes(state.clone()))
+        .nest("/opsku", core_api_routes(state.clone()))
+        .route("/opsku", get(index_ui))
+        .route("/opsku/", get(index_ui))
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .route("/opsku/api", any(api_not_found))
+        .route("/opsku/api/{*rest}", any(api_not_found));
+
+    if !trimmed.is_empty() && trimmed != "opsku" {
+        let prefix = format!("/{trimmed}");
+        let slash_prefix = format!("{prefix}/");
+        router = router
+            .nest(&prefix, core_api_routes(state))
+            .route(&prefix, get(index_ui))
+            .route(&slash_prefix, get(index_ui))
+            .route(&format!("{prefix}/api"), any(api_not_found))
+            .route(&format!("{prefix}/api/{{*rest}}"), any(api_not_found));
     }
-    let prefix = format!("/{trimmed}");
-    let slash_prefix = format!("{prefix}/");
-    root.nest(&prefix, core_routes(state))
-        .route(&slash_prefix, get(index_ui))
+    router
 }
 
 fn check_admin_auth(headers: &HeaderMap, expected: &str) -> bool {
@@ -499,12 +556,66 @@ async fn create_node(
     )
 }
 
-async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if !check_admin_auth(&headers, &state.admin_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        );
+async fn list_nodes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OriginalUri(orig_uri): OriginalUri,
+) -> Response {
+    let ctx = match auth::resolve(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(auth::AuthError::Unavailable) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
+                Json(json!({ "error": "authentication unavailable" })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    };
+    let session_allowed = orig_uri.path().starts_with("/opsku/");
+    match ctx.kind {
+        auth::AuthKind::System => {}
+        auth::AuthKind::Session if session_allowed => {}
+        auth::AuthKind::ApiKey => {
+            return (
+                StatusCode::FORBIDDEN,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
+                Json(json!({ "error": "forbidden" })),
+            )
+                .into_response();
+        }
+        _ => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
     }
 
     let rows = match sqlx::query(
@@ -517,8 +628,14 @@ async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl I
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                ],
                 Json(json!({ "error": "db query failed" })),
-            );
+            )
+                .into_response();
         }
     };
 
@@ -546,7 +663,16 @@ async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl I
         })
         .collect();
 
-    (StatusCode::OK, Json(json!({ "nodes": items })))
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Json(json!({ "nodes": items })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

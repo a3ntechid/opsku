@@ -1,0 +1,205 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { Server, RefreshCw, Activity, ShieldAlert } from '@lucide/svelte';
+	import { api, ApiError, type NodeSummary } from '$lib/api';
+
+	let nodes = $state<NodeSummary[]>([]);
+	let loading = $state(true);
+	let refreshing = $state(false);
+	let err = $state('');
+	let lastUpdated = $state<string | null>(null);
+	let inflight = false;
+
+	let onlineCount = $derived(nodes.filter((n) => n.status === 'online').length);
+	let offlineCount = $derived(nodes.filter((n) => n.status !== 'online').length);
+	let prodCount = $derived(nodes.filter((n) => n.env === 'prod').length);
+
+	async function loadNodes(manual = false) {
+		if (inflight) return;
+		inflight = true;
+		if (manual) refreshing = true;
+		err = '';
+		try {
+			const res = await api<{ nodes: NodeSummary[] }>('/nodes');
+			nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+			lastUpdated = new Date().toLocaleTimeString('id-ID', {
+				hour: '2-digit',
+				minute: '2-digit',
+				second: '2-digit'
+			});
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 401) {
+				await goto('/opsku/login?next=%2Fopsku%2Fdashboard');
+				return;
+			}
+			err = e instanceof ApiError ? e.message : 'Gagal memuat daftar server.';
+		} finally {
+			loading = false;
+			refreshing = false;
+			inflight = false;
+		}
+	}
+
+	function formatPct(val: number | null | undefined): string {
+		return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}%` : '—';
+	}
+
+	function formatRam(used: number | null | undefined, total: number | null | undefined): string {
+		if (typeof used !== 'number' || typeof total !== 'number' || total <= 0) return '—';
+		return `${Math.round(used)} / ${Math.round(total)} MB`;
+	}
+
+	function formatSeen(raw: string | null): string {
+		if (!raw) return 'Belum pernah terhubung';
+		const d = new Date(raw);
+		return Number.isNaN(d.getTime()) ? raw : d.toLocaleString('id-ID');
+	}
+
+	onMount(() => {
+		loadNodes();
+		const timer = setInterval(() => {
+			if (document.visibilityState === 'visible') {
+				loadNodes();
+			}
+		}, 10000);
+		return () => clearInterval(timer);
+	});
+</script>
+
+<svelte:head>
+	<title>Dashboard — OpsKu</title>
+</svelte:head>
+
+<div class="space-y-6">
+	<div class="flex flex-wrap items-end justify-between gap-4">
+		<div>
+			<h1 class="font-display text-2xl font-bold text-foreground sm:text-3xl">Ringkasan Armada</h1>
+			<p class="mt-1 text-sm text-muted-foreground">
+				Data langsung dari server Core tanpa data contoh.{#if lastUpdated} · Diperbarui <span class="font-mono tabular-nums">{lastUpdated}</span>{/if}
+			</p>
+		</div>
+		<button
+			type="button"
+			class="clay-button-secondary"
+			onclick={() => loadNodes(true)}
+			disabled={refreshing}
+		>
+			<RefreshCw size={16} />
+			<span>{refreshing ? 'Memuat...' : 'Segarkan'}</span>
+		</button>
+	</div>
+
+	{#if err}
+		<div class="status-danger flex items-center gap-2.5 rounded-2xl px-4 py-3 text-sm" role="alert">
+			<ShieldAlert size={18} />
+			<span>{err}</span>
+		</div>
+	{/if}
+
+	<section aria-label="Statistik armada" class="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
+		<div class="clay-card p-4 sm:p-5">
+			<div class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Total Node</div>
+			<div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{nodes.length}</div>
+		</div>
+		<div class="clay-card p-4 sm:p-5">
+			<div class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Online</div>
+			<div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{onlineCount}</div>
+		</div>
+		<div class="clay-card p-4 sm:p-5">
+			<div class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Offline / Pending</div>
+			<div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{offlineCount}</div>
+		</div>
+		<div class="clay-card p-4 sm:p-5">
+			<div class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Production</div>
+			<div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{prodCount}</div>
+		</div>
+	</section>
+
+	<section class="clay-card space-y-4 p-5 sm:p-6">
+		<div class="flex items-center justify-between gap-3">
+			<h2 class="flex items-center gap-2 font-display text-lg font-bold text-foreground">
+				<Server size={18} />
+				<span>Daftar Server</span>
+			</h2>
+			<span class="font-mono text-xs tabular-nums text-muted-foreground">{nodes.length} node</span>
+		</div>
+
+		{#if loading}
+			<div class="grid gap-3 sm:grid-cols-2">
+				{#each [1, 2] as idx (idx)}
+					<div class="clay-card-elevated h-32 animate-pulse p-4"></div>
+				{/each}
+			</div>
+		{:else if nodes.length === 0}
+			<div class="clay-card-elevated space-y-2 p-6 text-center">
+				<div class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-card text-primary">
+					<Activity size={20} />
+				</div>
+				<h3 class="text-base font-bold text-foreground">Belum Ada Server Terdaftar</h3>
+				<p class="mx-auto max-w-md text-sm text-muted-foreground">
+					Belum ada node agen yang terdaftar di database Core. Node akan tampil otomatis setelah didaftarkan dan terhubung ke <code>/api/v1/agent/ws</code>.
+				</p>
+			</div>
+		{:else}
+			<div class="grid gap-4 md:grid-cols-2">
+				{#each nodes as node (node.id)}
+					<article class="clay-card-elevated space-y-3 p-4">
+						<div class="flex items-start justify-between gap-3">
+							<div class="min-w-0">
+								<h3 class="truncate text-base font-bold text-foreground">{node.name}</h3>
+								<div class="mt-0.5 font-mono text-xs text-muted-foreground">
+									{node.agent_version ? `agent ${node.agent_version}` : 'versi belum dilaporkan'}
+								</div>
+							</div>
+							<div class="flex shrink-0 items-center gap-1.5">
+								<span
+									class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase {node.env === 'prod'
+										? 'status-danger'
+										: 'status-warn'}"
+								>
+									{node.env}
+								</span>
+								<span
+									class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase {node.status === 'online'
+										? 'status-ok'
+										: 'status-warn'}"
+								>
+									{node.status}
+								</span>
+							</div>
+						</div>
+
+						<dl class="grid grid-cols-3 gap-2 rounded-2xl bg-card p-3 text-xs">
+							<div>
+								<dt class="text-muted-foreground">CPU</dt>
+								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
+									{formatPct(node.last_metrics?.cpu_pct)}
+								</dd>
+							</div>
+							<div>
+								<dt class="text-muted-foreground">RAM</dt>
+								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
+									{formatRam(node.last_metrics?.memory_used_mb, node.last_metrics?.memory_total_mb)}
+								</dd>
+							</div>
+							<div>
+								<dt class="text-muted-foreground">Disk</dt>
+								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
+									{formatPct(node.last_metrics?.disk_used_pct)}
+								</dd>
+							</div>
+						</dl>
+
+						<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+							<span>Terakhir aktif: {formatSeen(node.last_seen_at)}</span>
+							{#if node.capabilities.length > 0}
+								<span class="font-mono">{node.capabilities.join(', ')}</span>
+							{/if}
+						</div>
+					</article>
+				{/each}
+			</div>
+		{/if}
+	</section>
+</div>

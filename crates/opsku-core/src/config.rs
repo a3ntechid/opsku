@@ -35,6 +35,8 @@ pub enum ConfigError {
     InvalidProxy,
     #[error("invalid Busyra SSO configuration: {0}")]
     InvalidSsoConfig(&'static str),
+    #[error("invalid OPSKU_WEB_UPSTREAM: {0}")]
+    InvalidWebUpstream(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +213,7 @@ pub struct CoreConfig {
     pub public_origin: String,
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub sso: Option<SsoConfig>,
+    pub web_upstream: Option<Url>,
 }
 
 fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
@@ -222,6 +225,30 @@ fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
         return None;
     }
     Some(val)
+}
+
+fn parse_web_upstream(raw: &str) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw).map_err(|_| ConfigError::InvalidWebUpstream("malformed URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError::InvalidWebUpstream(
+            "scheme must be http or https",
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(ConfigError::InvalidWebUpstream("missing host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::InvalidWebUpstream("credentials not allowed"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ConfigError::InvalidWebUpstream(
+            "query or fragment not allowed",
+        ));
+    }
+    if !url.path().is_empty() && url.path() != "/" {
+        return Err(ConfigError::InvalidWebUpstream("must not include a path"));
+    }
+    Ok(url)
 }
 
 impl CoreConfig {
@@ -299,6 +326,11 @@ impl CoreConfig {
         }
 
         let sso = SsoConfig::from_lookup(&lookup, &public_origin)?;
+        let web_upstream = lookup("OPSKU_WEB_UPSTREAM")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|raw| parse_web_upstream(&raw))
+            .transpose()?;
 
         Ok(Self {
             public_origin,
@@ -309,6 +341,7 @@ impl CoreConfig {
             admin_token,
             base_path,
             sso,
+            web_upstream,
         })
     }
 }
