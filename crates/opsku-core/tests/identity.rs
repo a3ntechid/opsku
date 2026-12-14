@@ -503,6 +503,105 @@ async fn setup_expiry_validation_and_audit_are_atomic() {
 }
 
 #[tokio::test]
+async fn relogin_replaces_only_presented_session_without_step_up() {
+    let f = Fixture::new();
+    let state = initialized(&f).await;
+    let router = app(&state);
+    let other = login(&router).await;
+    let first = login(&router).await;
+    let body = json_body(me(&router, &first).await).await;
+    let renew = post("reauth")
+        .header("cookie", &first)
+        .header("x-opsku-csrf", body["csrf"].as_str().unwrap());
+    let renewed = send(&router, renew, json!({"password":PASSWORD})).await;
+    assert_eq!(renewed.status(), 200);
+    let old = renewed.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let elevated = json_body(me(&router, old).await).await;
+    assert!(elevated["reauthenticated_at"].is_number());
+    sqlx::query(
+        "UPDATE user_sessions SET expires_at=unixepoch()+600 WHERE reauthenticated_at IS NOT NULL",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let req = post("login")
+        .header("cookie", old)
+        .header("x-opsku-csrf", elevated["csrf"].as_str().unwrap());
+    let res = send(&router, req, credentials()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(me(&router, old).await.status(), 401);
+    assert_eq!(me(&router, &other).await.status(), 200);
+    let fresh = res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let current = me(&router, fresh).await;
+    assert_eq!(current.status(), 200);
+    assert_eq!(
+        json_body(current).await.get("reauthenticated_at"),
+        Some(&Value::Null)
+    );
+    let lifetime: i64 =
+        sqlx::query_scalar("SELECT expires_at-created_at FROM user_sessions WHERE token_hash=?")
+            .bind(opsku_protocol::sha256_hex(
+                fresh.strip_prefix("opsku_session=").unwrap().as_bytes(),
+            ))
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(lifetime, 43200);
+}
+
+#[tokio::test]
+async fn relogin_failure_keeps_presented_session() {
+    let f = Fixture::new();
+    let state = initialized(&f).await;
+    let router = app(&state);
+    let old = login(&router).await;
+    let body = json_body(me(&router, &old).await).await;
+    let req = |csrf: &str| {
+        post("login")
+            .header("cookie", &old)
+            .header("x-opsku-csrf", csrf)
+    };
+    let csrf = body["csrf"].as_str().unwrap();
+    assert_eq!(
+        send(&router, req("invalid"), credentials()).await.status(),
+        403
+    );
+    assert_eq!(me(&router, &old).await.status(), 200);
+    let bad = json!({"email":EMAIL,"password":"wrong"});
+    assert_eq!(send(&router, req(csrf), bad).await.status(), 401);
+    assert_eq!(me(&router, &old).await.status(), 200);
+    sqlx::query(
+        "CREATE TRIGGER reject_login BEFORE INSERT ON audit_logs WHEN NEW.action='auth.login'
+                 BEGIN SELECT RAISE(ABORT,'audit unavailable'); END",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let failed = send(&router, req(csrf), credentials()).await;
+    assert_eq!(failed.status(), 503);
+    assert!(!failed.headers().contains_key("set-cookie"));
+    assert_eq!(me(&router, &old).await.status(), 200);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM user_sessions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn session_rotation_csrf_and_expiry() {
     let f = Fixture::new();
     let state = initialized(&f).await;

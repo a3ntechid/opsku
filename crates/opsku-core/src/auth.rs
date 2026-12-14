@@ -540,24 +540,35 @@ struct Reauth {
     password: String,
 }
 
+enum SessionMode {
+    Login { replace: Option<String> },
+    Reauth(String),
+}
+
 async fn login(
     State(state): State<AppState>,
     Extension(ip): Extension<IpAddr>,
     headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Result<Response, AuthError> {
+    let mut replace = None;
     if let Some(token) = session_token(&headers)? {
         let mut conn = state.db.acquire().await?;
         match live_session(&mut conn, &sha256_hex(token.as_bytes())).await {
-            Ok(_) => {
-                write_token_hash(&headers)?;
-            }
+            Ok(_) => replace = Some(write_token_hash(&headers)?),
             Err(AuthError::Unauthorized) => (), // Stale HttpOnly cookie; allow a fresh login.
             Err(err) => return Err(err),
         }
     }
     let email = normalize_email(&input.email)?;
-    authenticate(&state, ip, &email, input.password, None).await
+    authenticate(
+        &state,
+        ip,
+        &email,
+        input.password,
+        SessionMode::Login { replace },
+    )
+    .await
 }
 
 async fn reauth(
@@ -571,7 +582,14 @@ async fn reauth(
         let mut conn = state.db.acquire().await?;
         live_session(&mut conn, &hash).await?
     };
-    authenticate(&state, ip, &session.user.email, input.password, Some(&hash)).await
+    authenticate(
+        &state,
+        ip,
+        &session.user.email,
+        input.password,
+        SessionMode::Reauth(hash),
+    )
+    .await
 }
 
 #[derive(sqlx::FromRow)]
@@ -586,15 +604,14 @@ async fn authenticate(
     ip: IpAddr,
     email: &str,
     password: String,
-    prior: Option<&str>,
+    mode: SessionMode,
 ) -> Result<Response, AuthError> {
     if password.len() > 512 {
         return Err(AuthError::Invalid);
     }
-    let action = if prior.is_some() {
-        "auth.reauth"
-    } else {
-        "auth.login"
+    let action = match mode {
+        SessionMode::Login { .. } => "auth.login",
+        SessionMode::Reauth(_) => "auth.reauth",
     };
     let limits = Limits::new(action, ip, email);
     let credential = {
@@ -621,15 +638,21 @@ async fn authenticate(
         return limits.failed(tx, &format!("{action}.denied")).await;
     };
     let now = Utc::now().timestamp();
-    let expires = if let Some(hash) = prior {
-        let old = live_session(&mut tx, hash).await?;
-        if old.user.id != user.id || old.user.credential_revision != user.credential_revision {
-            return Err(AuthError::Unauthorized);
+    let (expires, reauthenticated_at) = match mode {
+        SessionMode::Login { replace } => {
+            if let Some(hash) = replace {
+                revoke(&mut tx, &hash).await?;
+            }
+            (now + 43200, None)
         }
-        revoke(&mut tx, hash).await?;
-        old.expires_at
-    } else {
-        now + 43200
+        SessionMode::Reauth(hash) => {
+            let old = live_session(&mut tx, &hash).await?;
+            if old.user.id != user.id || old.user.credential_revision != user.credential_revision {
+                return Err(AuthError::Unauthorized);
+            }
+            revoke(&mut tx, &hash).await?;
+            (old.expires_at, Some(now))
+        }
     };
     let token = generate_nonce_b64();
     let result = sqlx::query("INSERT INTO user_sessions(
@@ -637,7 +660,7 @@ async fn authenticate(
         SELECT ?,?,id,credential_revision,?,?,?,? FROM users
         WHERE id=? AND active=1 AND credential_revision=? AND password_hash=? AND totp_secret_enc IS NULL")
         .bind(Uuid::new_v4().to_string()).bind(sha256_hex(token.as_bytes())).bind(now).bind(now).bind(expires)
-        .bind(prior.map(|_| now)).bind(&user.id).bind(user.credential_revision).bind(user.password_hash)
+        .bind(reauthenticated_at).bind(&user.id).bind(user.credential_revision).bind(user.password_hash)
         .execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(AuthError::Unauthorized);
