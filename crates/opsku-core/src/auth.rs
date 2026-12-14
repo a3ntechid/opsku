@@ -1,7 +1,7 @@
-use crate::{AppState, check_admin_auth};
+use crate::{AppState, check_admin_auth, crypto};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
+    password_hash::{SaltString, rand_core::OsRng as ArgonOsRng},
 };
 use axum::{
     Extension, Json, Router,
@@ -12,19 +12,30 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
+use hmac::{Hmac, Mac};
 use opsku_protocol::{generate_nonce_b64, sha256_hex};
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha1::Sha1;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::net::{IpAddr, SocketAddr};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+pub(crate) const STEP_UP_MAX_AGE_SECS: i64 = 300;
+const CHALLENGE_TTL_SECS: i64 = 300;
+const TOTP_PENDING_TTL_SECS: i64 = 600;
+const RECOVERY_CODE_COUNT: usize = 10;
+const TOTP_PERIOD_SECS: i64 = 30;
+const MAX_CHALLENGE_ATTEMPTS: i64 = 5;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthKind {
     System,
     Session,
+    ApiKey,
 }
 
 #[derive(Debug)]
@@ -44,12 +55,20 @@ pub enum AuthError {
     Unauthorized,
     Forbidden,
     Initialized,
+    Conflict,
+    NotFound,
     Limited(i64),
     Unavailable,
 }
 
 impl From<sqlx::Error> for AuthError {
-    fn from(_: sqlx::Error) -> Self {
+    fn from(err: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(db_err) = &err {
+            let msg = db_err.message();
+            if db_err.is_unique_violation() || msg.contains("last active admin") {
+                return Self::Conflict;
+            }
+        }
         Self::Unavailable
     }
 }
@@ -62,6 +81,8 @@ impl IntoResponse for AuthError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::Initialized => (StatusCode::CONFLICT, "already initialized"),
+            Self::Conflict => (StatusCode::CONFLICT, "conflict"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not found"),
             Self::Limited(seconds) => {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
@@ -87,6 +108,10 @@ pub(crate) fn routes(state: AppState) -> Router {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/reauth", post(reauth))
+        .route("/totp/setup", post(totp_setup))
+        .route("/totp/enable", post(totp_enable))
+        .route("/totp/verify", post(totp_verify))
+        .route("/totp/disable", post(totp_disable))
         .layer(DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state)
@@ -98,7 +123,10 @@ pub(crate) fn single_header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a
     values.next().is_none().then_some(value)
 }
 
-pub(crate) fn session_token(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+pub(crate) fn cookie_named<'a>(
+    headers: &'a HeaderMap,
+    target: &str,
+) -> Result<Option<&'a str>, AuthError> {
     let mut token = None;
     for raw in headers.get_all(header::COOKIE) {
         for item in raw
@@ -107,7 +135,7 @@ pub(crate) fn session_token(headers: &HeaderMap) -> Result<Option<&str>, AuthErr
             .split(';')
         {
             if let Some((name, value)) = item.trim().split_once('=')
-                && name.trim() == "opsku_session"
+                && name.trim() == target
                 && (value.is_empty() || token.replace(value).is_some())
             {
                 return Err(AuthError::Unauthorized);
@@ -117,8 +145,40 @@ pub(crate) fn session_token(headers: &HeaderMap) -> Result<Option<&str>, AuthErr
     Ok(token)
 }
 
-fn csrf(token: &str) -> String {
+pub(crate) fn session_token(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+    cookie_named(headers, "opsku_session")
+}
+
+pub(crate) fn challenge_token(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+    cookie_named(headers, "opsku_challenge")
+}
+
+pub(crate) fn csrf(token: &str) -> String {
     sha256_hex(format!("opsku:csrf:v1:{token}").as_bytes())
+}
+
+pub(crate) fn client_ip(state: &AppState, req: &Request) -> Result<IpAddr, AuthError> {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .ok_or(AuthError::Forbidden)?
+        .0
+        .ip()
+        .to_canonical();
+    let mut ip = peer;
+    if state
+        .trusted_proxy_cidrs
+        .iter()
+        .any(|net| net.contains(&peer))
+        && let Some(forwarded) = single_header(req.headers(), "cf-connecting-ip")
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+        && !forwarded.is_unspecified()
+        && !forwarded.is_multicast()
+    {
+        ip = forwarded;
+    }
+    Ok(ip)
 }
 
 fn validate_request(state: &AppState, req: &mut Request) -> Result<(), AuthError> {
@@ -135,32 +195,13 @@ fn validate_request(state: &AppState, req: &mut Request) -> Result<(), AuthError
     if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
         return Err(AuthError::UnsupportedMedia);
     }
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .ok_or(AuthError::Forbidden)?
-        .0
-        .ip()
-        .to_canonical();
-    let mut ip = peer;
-    if state
-        .trusted_proxy_cidrs
-        .iter()
-        .any(|net| net.contains(&peer))
-        && let Some(forwarded) = single_header(headers, "cf-connecting-ip")
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .map(|ip| ip.to_canonical())
-        && !forwarded.is_unspecified()
-        && !forwarded.is_multicast()
-    {
-        ip = forwarded;
-    }
+    let ip = client_ip(state, req)?;
     req.extensions_mut().insert(ip);
     Ok(())
 }
 
 #[derive(Clone)]
-struct Audited;
+pub(crate) struct Audited;
 
 async fn boundary(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let mut res = match validate_request(&state, &mut req) {
@@ -176,14 +217,22 @@ async fn boundary(State(state): State<AppState>, mut req: Request, next: Next) -
             res = err.into_response();
         }
     }
+    security_headers(&mut res);
+    res
+}
+
+pub(crate) fn security_headers(res: &mut Response) {
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
-    res
 }
 
-async fn audit(conn: &mut SqliteConnection, actor: &str, action: &str) -> Result<(), AuthError> {
+pub(crate) async fn audit(
+    conn: &mut SqliteConnection,
+    actor: &str,
+    action: &str,
+) -> Result<(), AuthError> {
     sqlx::query("INSERT INTO audit_logs (id, actor, action, created_at) VALUES (?, ?, ?, ?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
@@ -197,8 +246,12 @@ async fn audit(conn: &mut SqliteConnection, actor: &str, action: &str) -> Result
 pub async fn issue_setup_code(db: &SqlitePool) -> Result<String, AuthError> {
     let code = generate_nonce_b64();
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let result = sqlx::query("UPDATE bootstrap_state SET setup_hash=?, expires_at=unixepoch()+600 WHERE id=1 AND initialized=0")
-        .bind(sha256_hex(code.as_bytes())).execute(&mut *tx).await?;
+    let result = sqlx::query(
+        "UPDATE bootstrap_state SET setup_hash=?, expires_at=unixepoch()+600 WHERE id=1 AND initialized=0",
+    )
+    .bind(sha256_hex(code.as_bytes()))
+    .execute(&mut *tx)
+    .await?;
     if result.rows_affected() != 1 {
         return Err(AuthError::Initialized);
     }
@@ -218,18 +271,18 @@ async fn initialized(conn: &mut SqliteConnection) -> Result<bool, AuthError> {
 async fn status(State(state): State<AppState>) -> Result<Json<Value>, AuthError> {
     let mut conn = state.db.acquire().await?;
     Ok(Json(
-        json!({"initialized":initialized(&mut conn).await?,"sso_enabled":false}),
+        json!({"initialized":initialized(&mut conn).await?,"sso_enabled":state.sso.is_some()}),
     ))
 }
 
 struct Limits([String; 2]);
 
 impl Limits {
-    fn new(purpose: &str, ip: IpAddr, email: &str) -> Self {
+    fn new(purpose: &str, ip: IpAddr, account: &str) -> Self {
         Self(
             [
                 format!("{purpose}:ip:{ip}"),
-                format!("{purpose}:account:{email}"),
+                format!("{purpose}:account:{account}"),
             ]
             .map(|s| sha256_hex(s.as_bytes())),
         )
@@ -260,24 +313,33 @@ impl Limits {
         Ok(tx)
     }
 
-    async fn failed(
+    async fn record_failure(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        tx: &mut SqliteConnection,
         action: &str,
-    ) -> Result<Response, AuthError> {
+    ) -> Result<(), AuthError> {
         for key in &self.0 {
             sqlx::query("INSERT INTO auth_limits(bucket,failed_at,blocked_until)
                 SELECT ?1, unixepoch(), unixepoch() + CASE WHEN count(*) >= 14 THEN 900 WHEN count(*) >= 4 THEN 60 ELSE 0 END
                 FROM auth_limits WHERE bucket=?1 AND failed_at>unixepoch()-900")
                 .bind(key).execute(&mut *tx).await?;
         }
-        audit(&mut tx, "anonymous", action).await?;
+        audit(tx, "anonymous", action).await?;
+        Ok(())
+    }
+
+    async fn failed(
+        &self,
+        mut tx: Transaction<'_, Sqlite>,
+        action: &str,
+    ) -> Result<Response, AuthError> {
+        self.record_failure(&mut tx, action).await?;
         tx.commit().await?;
         Ok((Extension(Audited), AuthError::Unauthorized).into_response())
     }
 }
 
-async fn password_work<T: Send + 'static>(
+pub(crate) async fn password_work<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, AuthError> + Send + 'static,
 ) -> Result<T, AuthError> {
     static SLOTS: Semaphore = Semaphore::const_new(4);
@@ -290,9 +352,9 @@ async fn password_work<T: Send + 'static>(
     .map_err(|_| AuthError::Unavailable)?
 }
 
-fn hash_password(password: &str) -> Result<String, AuthError> {
+pub(crate) fn hash_password(password: &str) -> Result<String, AuthError> {
     Argon2::default()
-        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .hash_password(password.as_bytes(), &SaltString::generate(&mut ArgonOsRng))
         .map(|hash| hash.to_string())
         .map_err(|_| AuthError::Unavailable)
 }
@@ -314,7 +376,7 @@ fn verify_password(password: &str, stored: Option<&str>) -> Result<bool, AuthErr
     Ok(false)
 }
 
-fn normalize_email(raw: &str) -> Result<String, AuthError> {
+pub(crate) fn normalize_email(raw: &str) -> Result<String, AuthError> {
     let email = raw.trim().to_ascii_lowercase();
     let (local, domain) = email.split_once('@').ok_or(AuthError::Invalid)?;
     if email.len() > 254
@@ -332,6 +394,112 @@ fn normalize_email(raw: &str) -> Result<String, AuthError> {
         return Err(AuthError::Invalid);
     }
     Ok(email)
+}
+
+pub(crate) fn validate_password(password: &str) -> Result<(), AuthError> {
+    if password.len() > 512 || !(12..=128).contains(&password.chars().count()) {
+        return Err(AuthError::Invalid);
+    }
+    Ok(())
+}
+
+// --- RFC 4648 Base32 & RFC 6238 TOTP (HMAC-SHA1, 6 digits, 30s) ---
+
+const BASE32_ALPHA: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let mut buf: u32 = 0;
+    let mut bits = 0;
+    for &b in data {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BASE32_ALPHA[((buf >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BASE32_ALPHA[((buf << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+fn totp_at_step(secret: &[u8], step: i64) -> Result<String, AuthError> {
+    let mut mac = Hmac::<Sha1>::new_from_slice(secret).map_err(|_| AuthError::Unavailable)?;
+    mac.update(&(step as u64).to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[19] & 0x0f) as usize;
+    let code = ((u32::from(digest[offset] & 0x7f) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]))
+        % 1_000_000;
+    Ok(format!("{code:06}"))
+}
+
+fn verify_totp_step(
+    secret: &[u8],
+    code: &str,
+    now_unix: i64,
+    last_used_step: Option<i64>,
+) -> Result<Option<i64>, AuthError> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let current = now_unix / TOTP_PERIOD_SECS;
+    let mut matched = None;
+    for offset in [-1i64, 0, 1] {
+        let candidate_step = current + offset;
+        let expected = totp_at_step(secret, candidate_step)?;
+        if bool::from(expected.as_bytes().ct_eq(code.as_bytes())) {
+            matched = Some(candidate_step);
+        }
+    }
+    Ok(matched.filter(|step| last_used_step.is_none_or(|last| *step > last)))
+}
+
+fn generate_recovery_codes() -> Vec<String> {
+    let mut codes = Vec::with_capacity(RECOVERY_CODE_COUNT);
+    for _ in 0..RECOVERY_CODE_COUNT {
+        let mut raw = [0u8; 10];
+        OsRng.fill_bytes(&mut raw);
+        let enc = base32_encode(&raw);
+        // 16 base32 chars -> XXXX-XXXX-XXXX-XXXX (80 bits entropy)
+        codes.push(format!(
+            "{}-{}-{}-{}",
+            &enc[0..4],
+            &enc[4..8],
+            &enc[8..12],
+            &enc[12..16]
+        ));
+    }
+    codes
+}
+
+fn normalize_recovery_code(raw: &str) -> Option<String> {
+    let norm: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '\t'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if norm.len() == 16 && norm.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+fn encode_otpauth_label(email: &str) -> String {
+    let mut out = String::with_capacity(email.len());
+    for b in email.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -354,14 +522,10 @@ async fn bootstrap(
     }
     let name = input.name.trim();
     let email = normalize_email(&input.email)?;
-    if name.is_empty()
-        || name.len() > 256
-        || name.chars().any(char::is_control)
-        || input.password.len() > 512
-        || !(12..=128).contains(&input.password.chars().count())
-    {
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
         return Err(AuthError::Invalid);
     }
+    validate_password(&input.password)?;
     let limits = Limits::new("setup", ip, &email);
     limits.check(&mut conn).await?;
     let code = sha256_hex(input.setup_code.as_bytes());
@@ -409,25 +573,28 @@ async fn bootstrap(
 }
 
 #[derive(sqlx::FromRow, Serialize)]
-struct User {
-    id: String,
-    name: String,
-    email: String,
-    role: String,
-    allow_shell: bool,
+pub(crate) struct User {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) email: String,
+    pub(crate) role: String,
+    pub(crate) allow_shell: bool,
     #[serde(skip)]
-    credential_revision: i64,
+    pub(crate) credential_revision: i64,
 }
 
 #[derive(sqlx::FromRow)]
-struct Session {
+pub(crate) struct Session {
     #[sqlx(flatten)]
-    user: User,
-    expires_at: i64,
-    reauthenticated_at: Option<i64>,
+    pub(crate) user: User,
+    pub(crate) expires_at: i64,
+    pub(crate) reauthenticated_at: Option<i64>,
 }
 
-async fn live_session(conn: &mut SqliteConnection, hash: &str) -> Result<Session, AuthError> {
+pub(crate) async fn live_session(
+    conn: &mut SqliteConnection,
+    hash: &str,
+) -> Result<Session, AuthError> {
     sqlx::query_as("SELECT u.id,u.name,u.email,u.role,u.allow_shell,u.credential_revision,s.expires_at,s.reauthenticated_at
         FROM user_sessions s JOIN users u ON u.id=s.user_id
         WHERE s.token_hash=? AND s.revoked_at IS NULL AND u.active=1 AND s.credential_revision=u.credential_revision
@@ -447,8 +614,109 @@ async fn touch_session(db: &SqlitePool, token: &str) -> Result<Session, AuthErro
     Ok(session)
 }
 
+pub(crate) fn require_step_up(session: &Session, now: i64) -> Result<(), AuthError> {
+    let ok = session
+        .reauthenticated_at
+        .is_some_and(|t| now - t <= STEP_UP_MAX_AGE_SECS && t <= now + 5);
+    if ok {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden)
+    }
+}
+
+pub(crate) fn role_rank(role: &str) -> u8 {
+    match role {
+        "admin" => 3,
+        "operator" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
+pub(crate) fn min_role(a: &str, b: &str) -> &'static str {
+    match role_rank(a).min(role_rank(b)) {
+        3 => "admin",
+        2 => "operator",
+        _ => "viewer",
+    }
+}
+
+pub(crate) fn is_forbidden_api_scope(scope: &str) -> bool {
+    let s = scope.trim().to_ascii_lowercase();
+    s.is_empty()
+        || s == "*"
+        || s == "admin"
+        || s.starts_with("admin:")
+        || s.starts_with("users")
+        || s.contains("shell")
+        || s.contains("pty")
+        || s.contains("secret")
+        || s.contains("approv")
+}
+
+fn is_write_scope(scope: &str) -> bool {
+    let s = scope.trim().to_ascii_lowercase();
+    s == "write" || s.ends_with(":write") || s.ends_with(":exec") || s.ends_with(":delete")
+}
+
+#[derive(sqlx::FromRow)]
+struct ApiKeyRow {
+    id: String,
+    user_id: String,
+    scopes_json: String,
+    max_role: String,
+    user_role: String,
+    credential_revision: i64,
+}
+
+async fn resolve_api_key(db: &SqlitePool, raw_key: &str) -> Result<AuthContext, AuthError> {
+    let key_hash = sha256_hex(raw_key.as_bytes());
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query_as::<_, ApiKeyRow>(
+        "SELECT k.id, k.user_id, k.scopes_json, k.max_role, u.role AS user_role, u.credential_revision
+        FROM api_keys k JOIN users u ON u.id = k.user_id
+        WHERE k.key_hash = ? AND k.revoked_at IS NULL AND k.expires_at > unixepoch()
+        AND u.active = 1 AND k.credential_revision = u.credential_revision",
+    )
+    .bind(&key_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AuthError::Unauthorized)?;
+    sqlx::query("UPDATE api_keys SET last_used_at = unixepoch() WHERE id = ?")
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let effective_role = min_role(&row.max_role, &row.user_role).to_string();
+    let issued: Vec<String> = serde_json::from_str(&row.scopes_json).unwrap_or_default();
+    let scopes = issued
+        .into_iter()
+        .filter(|s| !is_forbidden_api_scope(s))
+        .filter(|s| effective_role != "viewer" || !is_write_scope(s))
+        .collect();
+
+    Ok(AuthContext {
+        actor: format!("api_key:{}", row.id),
+        user_id: Some(row.user_id),
+        role: effective_role,
+        kind: AuthKind::ApiKey,
+        scopes,
+        credential_revision: row.credential_revision,
+    })
+}
+
 pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<AuthContext, AuthError> {
     if headers.contains_key(header::AUTHORIZATION) {
+        if !matches!(session_token(headers), Ok(None)) {
+            return Err(AuthError::Unauthorized);
+        }
+        let val = single_header(headers, "authorization").ok_or(AuthError::Unauthorized)?;
+        let bearer = val.strip_prefix("Bearer ").ok_or(AuthError::Unauthorized)?;
+        if bearer.starts_with("opsku_usr_") {
+            return resolve_api_key(&state.db, bearer).await;
+        }
         if !check_admin_auth(headers, &state.admin_token) {
             return Err(AuthError::Unauthorized);
         }
@@ -476,12 +744,22 @@ pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<AuthContex
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, AuthError> {
     let token = session_token(&headers)?.ok_or(AuthError::Unauthorized)?;
     let session = touch_session(&state.db, token).await?;
-    Ok(Json(
-        json!({"user":session.user,"csrf":csrf(token),"reauthenticated_at":session.reauthenticated_at}),
-    ))
+    let (totp_enabled, sso_linked): (bool, bool) = sqlx::query_as(
+        "SELECT totp_secret_enc IS NOT NULL, issuer IS NOT NULL FROM users WHERE id = ?",
+    )
+    .bind(&session.user.id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(json!({
+        "user": session.user,
+        "csrf": csrf(token),
+        "reauthenticated_at": session.reauthenticated_at,
+        "totp_enabled": totp_enabled,
+        "sso_linked": sso_linked
+    })))
 }
 
-fn cookie(state: &AppState, value: &str) -> String {
+pub(crate) fn session_cookie(state: &AppState, value: &str) -> String {
     let secure = if state.public_origin.starts_with("https://") {
         "; Secure"
     } else {
@@ -491,7 +769,23 @@ fn cookie(state: &AppState, value: &str) -> String {
     format!("opsku_session={value}; Path=/opsku{secure}; HttpOnly; SameSite=Lax{clear}")
 }
 
-fn write_token_hash(headers: &HeaderMap) -> Result<String, AuthError> {
+pub(crate) fn challenge_cookie(state: &AppState, value: &str) -> String {
+    let secure = if state.public_origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let age = if value.is_empty() {
+        "Max-Age=0"
+    } else {
+        "Max-Age=300"
+    };
+    format!(
+        "opsku_challenge={value}; Path=/opsku/api/v1/auth{secure}; HttpOnly; SameSite=Lax; {age}"
+    )
+}
+
+pub(crate) fn write_token_hash(headers: &HeaderMap) -> Result<String, AuthError> {
     let token = session_token(headers)?.ok_or(AuthError::Unauthorized)?;
     let supplied = single_header(headers, "x-opsku-csrf").ok_or(AuthError::Forbidden)?;
     if !bool::from(csrf(token).as_bytes().ct_eq(supplied.as_bytes())) {
@@ -513,6 +807,67 @@ async fn revoke(conn: &mut SqliteConnection, hash: &str) -> Result<(), AuthError
     Ok(())
 }
 
+pub(crate) async fn issue_session(
+    tx: &mut SqliteConnection,
+    user_id: &str,
+    credential_revision: i64,
+    expires_at: i64,
+    reauthenticated_at: Option<i64>,
+) -> Result<String, AuthError> {
+    let token = generate_nonce_b64();
+    let now = Utc::now().timestamp();
+    let result = sqlx::query(
+        "INSERT INTO user_sessions(
+            id,token_hash,user_id,credential_revision,created_at,last_seen_at,expires_at,reauthenticated_at)
+        SELECT ?,?,id,credential_revision,?,?,?,? FROM users
+        WHERE id=? AND active=1 AND credential_revision=?",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(now)
+    .bind(now)
+    .bind(expires_at)
+    .bind(reauthenticated_at)
+    .bind(user_id)
+    .bind(credential_revision)
+    .execute(tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AuthError::Unauthorized);
+    }
+    Ok(token)
+}
+
+pub(crate) async fn issue_totp_challenge(
+    tx: &mut SqliteConnection,
+    user_id: &str,
+    credential_revision: i64,
+    purpose: &str,
+    replace_session_hash: Option<&str>,
+    reauth_session_hash: Option<&str>,
+) -> Result<String, AuthError> {
+    let raw = generate_nonce_b64();
+    let now = Utc::now().timestamp();
+    sqlx::query(
+        "INSERT INTO auth_challenges(
+            id, token_hash, user_id, credential_revision, purpose,
+            replace_session_hash, reauth_session_hash, attempts, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(sha256_hex(raw.as_bytes()))
+    .bind(user_id)
+    .bind(credential_revision)
+    .bind(purpose)
+    .bind(replace_session_hash)
+    .bind(reauth_session_hash)
+    .bind(now)
+    .bind(now + CHALLENGE_TTL_SECS)
+    .execute(tx)
+    .await?;
+    Ok(raw)
+}
+
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AuthError> {
     let hash = write_token_hash(&headers)?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -522,7 +877,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     tx.commit().await?;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, cookie(&state, ""))],
+        [(header::SET_COOKIE, session_cookie(&state, ""))],
     )
         .into_response())
 }
@@ -597,6 +952,7 @@ struct Credential {
     id: String,
     credential_revision: i64,
     password_hash: String,
+    totp_enabled: bool,
 }
 
 async fn authenticate(
@@ -618,8 +974,8 @@ async fn authenticate(
         let mut conn = state.db.acquire().await?;
         limits.check(&mut conn).await?;
         sqlx::query_as::<_, Credential>(
-            "SELECT id, credential_revision, password_hash FROM users
-            WHERE email=? AND active=1 AND password_hash IS NOT NULL AND totp_secret_enc IS NULL",
+            "SELECT id, credential_revision, password_hash, totp_secret_enc IS NOT NULL AS totp_enabled
+            FROM users WHERE email=? AND active=1 AND password_hash IS NOT NULL",
         )
         .bind(email)
         .fetch_optional(&mut *conn)
@@ -637,6 +993,55 @@ async fn authenticate(
     let Some(user) = verified else {
         return limits.failed(tx, &format!("{action}.denied")).await;
     };
+
+    if user.totp_enabled {
+        let (purpose, replace_hash, reauth_hash) = match mode {
+            SessionMode::Login { replace } => ("login_totp", replace, None),
+            SessionMode::Reauth(hash) => {
+                let old = live_session(&mut tx, &hash).await?;
+                if old.user.id != user.id
+                    || old.user.credential_revision != user.credential_revision
+                {
+                    return Err(AuthError::Unauthorized);
+                }
+                ("reauth_totp", None, Some(hash))
+            }
+        };
+        let raw_challenge = issue_totp_challenge(
+            &mut tx,
+            &user.id,
+            user.credential_revision,
+            purpose,
+            replace_hash.as_deref(),
+            reauth_hash.as_deref(),
+        )
+        .await?;
+        // Recheck password/totp state did not race.
+        let still_ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND active=1 AND credential_revision=? AND password_hash=? AND totp_secret_enc IS NOT NULL)",
+        )
+        .bind(&user.id)
+        .bind(user.credential_revision)
+        .bind(&user.password_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !still_ok {
+            return Err(AuthError::Unauthorized);
+        }
+        audit(
+            &mut tx,
+            &format!("user:{}", user.id),
+            &format!("{action}.totp_required"),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok((
+            [(header::SET_COOKIE, challenge_cookie(state, &raw_challenge))],
+            Json(json!({"totp_required": true, "purpose": purpose})),
+        )
+            .into_response());
+    }
+
     let now = Utc::now().timestamp();
     let (expires, reauthenticated_at) = match mode {
         SessionMode::Login { replace } => {
@@ -655,21 +1060,665 @@ async fn authenticate(
         }
     };
     let token = generate_nonce_b64();
-    let result = sqlx::query("INSERT INTO user_sessions(
+    let result = sqlx::query(
+        "INSERT INTO user_sessions(
             id,token_hash,user_id,credential_revision,created_at,last_seen_at,expires_at,reauthenticated_at)
         SELECT ?,?,id,credential_revision,?,?,?,? FROM users
-        WHERE id=? AND active=1 AND credential_revision=? AND password_hash=? AND totp_secret_enc IS NULL")
-        .bind(Uuid::new_v4().to_string()).bind(sha256_hex(token.as_bytes())).bind(now).bind(now).bind(expires)
-        .bind(reauthenticated_at).bind(&user.id).bind(user.credential_revision).bind(user.password_hash)
-        .execute(&mut *tx).await?;
+        WHERE id=? AND active=1 AND credential_revision=? AND password_hash=? AND totp_secret_enc IS NULL",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(now)
+    .bind(now)
+    .bind(expires)
+    .bind(reauthenticated_at)
+    .bind(&user.id)
+    .bind(user.credential_revision)
+    .bind(user.password_hash)
+    .execute(&mut *tx)
+    .await?;
     if result.rows_affected() != 1 {
         return Err(AuthError::Unauthorized);
     }
     audit(&mut tx, &format!("user:{}", user.id), action).await?;
     tx.commit().await?;
     Ok((
-        [(header::SET_COOKIE, cookie(state, &token))],
+        [(header::SET_COOKIE, session_cookie(state, &token))],
         Json(json!({"ok":true})),
+    )
+        .into_response())
+}
+
+// --- TOTP endpoints ---
+
+async fn totp_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AuthError> {
+    let key = state.crypto.as_deref().ok_or(AuthError::Unavailable)?;
+    let hash = write_token_hash(&headers)?;
+    let now = Utc::now().timestamp();
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let session = live_session(&mut tx, &hash).await?;
+    require_step_up(&session, now)?;
+
+    let already_enabled: bool =
+        sqlx::query_scalar("SELECT totp_secret_enc IS NOT NULL FROM users WHERE id = ?")
+            .bind(&session.user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if already_enabled {
+        return Err(AuthError::Conflict);
+    }
+
+    let mut secret_bytes = [0u8; 20];
+    OsRng.fill_bytes(&mut secret_bytes);
+    let secret_enc = crypto::seal(
+        key,
+        "totp_pending",
+        &session.user.id,
+        "secret_enc",
+        &secret_bytes,
+    )
+    .map_err(|_| AuthError::Unavailable)?;
+
+    sqlx::query(
+        "INSERT INTO totp_pending(user_id, secret_enc, created_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            secret_enc = excluded.secret_enc,
+            created_at = excluded.created_at,
+            expires_at = excluded.expires_at",
+    )
+    .bind(&session.user.id)
+    .bind(&secret_enc)
+    .bind(now)
+    .bind(now + TOTP_PENDING_TTL_SECS)
+    .execute(&mut *tx)
+    .await?;
+
+    audit(
+        &mut tx,
+        &format!("user:{}", session.user.id),
+        "auth.totp.setup",
+    )
+    .await?;
+    tx.commit().await?;
+
+    let secret_b32 = base32_encode(&secret_bytes);
+    let label = encode_otpauth_label(&session.user.email);
+    let otpauth_uri = format!(
+        "otpauth://totp/OpsKu:{label}?secret={secret_b32}&issuer=OpsKu&algorithm=SHA1&digits=6&period=30"
+    );
+    Ok(Json(json!({
+        "secret": secret_b32,
+        "otpauth_uri": otpauth_uri
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TotpCodeInput {
+    code: String,
+}
+
+async fn totp_enable(
+    State(state): State<AppState>,
+    Extension(ip): Extension<IpAddr>,
+    headers: HeaderMap,
+    Json(input): Json<TotpCodeInput>,
+) -> Result<Response, AuthError> {
+    let key = state.crypto.as_deref().ok_or(AuthError::Unavailable)?;
+    let hash = write_token_hash(&headers)?;
+    let now = Utc::now().timestamp();
+
+    let (session, pending_enc) = {
+        let mut conn = state.db.acquire().await?;
+        let session = live_session(&mut conn, &hash).await?;
+        require_step_up(&session, now)?;
+        let limits = Limits::new("totp_enable", ip, &session.user.id);
+        limits.check(&mut conn).await?;
+        let pending_enc: String = sqlx::query_scalar(
+            "SELECT secret_enc FROM totp_pending WHERE user_id = ? AND expires_at > unixepoch()",
+        )
+        .bind(&session.user.id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+        (session, pending_enc)
+    };
+
+    let limits = Limits::new("totp_enable", ip, &session.user.id);
+    let secret_bytes = crypto::open(
+        key,
+        "totp_pending",
+        &session.user.id,
+        "secret_enc",
+        &pending_enc,
+    )
+    .map_err(|_| AuthError::Unavailable)?;
+    let matched_step = verify_totp_step(&secret_bytes, input.code.trim(), now, None)?;
+    let Some(matched_step) = matched_step else {
+        let tx = limits.write(&state.db).await?;
+        return limits.failed(tx, "auth.totp.enable.denied").await;
+    };
+
+    let active_enc = crypto::seal(
+        key,
+        "users",
+        &session.user.id,
+        "totp_secret_enc",
+        &secret_bytes,
+    )
+    .map_err(|_| AuthError::Unavailable)?;
+
+    let recovery_codes = generate_recovery_codes();
+    let plain_for_hash = recovery_codes.clone();
+    let hashed_codes = password_work(move || {
+        let mut out = Vec::with_capacity(plain_for_hash.len());
+        for c in &plain_for_hash {
+            let norm = normalize_recovery_code(c).ok_or(AuthError::Unavailable)?;
+            out.push(hash_password(&norm)?);
+        }
+        Ok(out)
+    })
+    .await?;
+
+    let mut tx = limits.write(&state.db).await?;
+    let current = live_session(&mut tx, &hash).await?;
+    require_step_up(&current, now)?;
+    if current.user.credential_revision != session.user.credential_revision {
+        return Err(AuthError::Unauthorized);
+    }
+
+    let pending_deleted = sqlx::query(
+        "DELETE FROM totp_pending WHERE user_id = ? AND secret_enc = ? AND expires_at > unixepoch()",
+    )
+    .bind(&current.user.id)
+    .bind(&pending_enc)
+    .execute(&mut *tx)
+    .await?;
+    if pending_deleted.rows_affected() != 1 {
+        return Err(AuthError::Unauthorized);
+    }
+
+    // Triggers invalidate_credentials & invalidate_account_credentials: bumps revision & revokes old sessions/keys.
+    let updated = sqlx::query(
+        "UPDATE users SET totp_secret_enc = ? WHERE id = ? AND active = 1 AND credential_revision = ? AND totp_secret_enc IS NULL",
+    )
+    .bind(&active_enc)
+    .bind(&current.user.id)
+    .bind(current.user.credential_revision)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AuthError::Conflict);
+    }
+
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE user_id = ?")
+        .bind(&current.user.id)
+        .execute(&mut *tx)
+        .await?;
+    for code_hash in hashed_codes {
+        sqlx::query(
+            "INSERT INTO totp_recovery_codes(id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&current.user.id)
+        .bind(code_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO totp_state(user_id, last_step, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET last_step = excluded.last_step, updated_at = excluded.updated_at",
+    )
+    .bind(&current.user.id)
+    .bind(matched_step)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    let new_rev: i64 = sqlx::query_scalar("SELECT credential_revision FROM users WHERE id = ?")
+        .bind(&current.user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let new_token = issue_session(
+        &mut tx,
+        &current.user.id,
+        new_rev,
+        current.expires_at,
+        current.reauthenticated_at,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", current.user.id),
+        "auth.totp.enable",
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok((
+        [(header::SET_COOKIE, session_cookie(&state, &new_token))],
+        Json(json!({"ok": true, "recovery_codes": recovery_codes})),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FactorInput {
+    code: Option<String>,
+    recovery_code: Option<String>,
+}
+
+enum MatchedFactor {
+    TotpStep(i64),
+    RecoveryCode(String),
+}
+
+async fn check_factor(
+    db: &SqlitePool,
+    key: &crypto::CryptoKey,
+    user_id: &str,
+    totp_secret_enc: &str,
+    input_code: Option<&str>,
+    input_recovery: Option<&str>,
+    now: i64,
+) -> Result<Option<MatchedFactor>, AuthError> {
+    match (input_code, input_recovery) {
+        (Some(code), None) => {
+            let last_step: Option<i64> =
+                sqlx::query_scalar("SELECT last_step FROM totp_state WHERE user_id = ?")
+                    .bind(user_id)
+                    .fetch_optional(db)
+                    .await?;
+            let secret = crypto::open(key, "users", user_id, "totp_secret_enc", totp_secret_enc)
+                .map_err(|_| AuthError::Unavailable)?;
+            Ok(
+                verify_totp_step(&secret, code.trim(), now, last_step)?
+                    .map(MatchedFactor::TotpStep),
+            )
+        }
+        (None, Some(raw_rc)) => {
+            let Some(norm) = normalize_recovery_code(raw_rc) else {
+                return Ok(None);
+            };
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+            )
+            .bind(user_id)
+            .fetch_all(db)
+            .await?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let matched = password_work(move || {
+                let mut found = None;
+                for (id, hash) in rows {
+                    if let Ok(parsed) = PasswordHash::new(&hash)
+                        && Argon2::default()
+                            .verify_password(norm.as_bytes(), &parsed)
+                            .is_ok()
+                    {
+                        found = Some(id);
+                    }
+                }
+                Ok(found)
+            })
+            .await?;
+            Ok(matched.map(MatchedFactor::RecoveryCode))
+        }
+        _ => Err(AuthError::Invalid),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ChallengeRow {
+    id: String,
+    user_id: String,
+    credential_revision: i64,
+    purpose: String,
+    replace_session_hash: Option<String>,
+    reauth_session_hash: Option<String>,
+    attempts: i64,
+}
+
+async fn totp_verify(
+    State(state): State<AppState>,
+    Extension(ip): Extension<IpAddr>,
+    headers: HeaderMap,
+    Json(input): Json<FactorInput>,
+) -> Result<Response, AuthError> {
+    let key = state.crypto.as_deref().ok_or(AuthError::Unavailable)?;
+    let raw_challenge = challenge_token(&headers)?.ok_or(AuthError::Unauthorized)?;
+    let ch_hash = sha256_hex(raw_challenge.as_bytes());
+    let now = Utc::now().timestamp();
+
+    let (challenge, totp_secret_enc) = {
+        let mut conn = state.db.acquire().await?;
+        let ch = sqlx::query_as::<_, ChallengeRow>(
+            "SELECT id, user_id, credential_revision, purpose, replace_session_hash, reauth_session_hash, attempts
+            FROM auth_challenges
+            WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > unixepoch() AND attempts < ?",
+        )
+        .bind(&ch_hash)
+        .bind(MAX_CHALLENGE_ATTEMPTS)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+
+        let limits = Limits::new("totp_verify", ip, &ch.user_id);
+        limits.check(&mut conn).await?;
+
+        let secret_enc: String = sqlx::query_scalar(
+            "SELECT totp_secret_enc FROM users
+            WHERE id = ? AND active = 1 AND credential_revision = ? AND totp_secret_enc IS NOT NULL",
+        )
+        .bind(&ch.user_id)
+        .bind(ch.credential_revision)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+        (ch, secret_enc)
+    };
+
+    let matched = check_factor(
+        &state.db,
+        key,
+        &challenge.user_id,
+        &totp_secret_enc,
+        input.code.as_deref(),
+        input.recovery_code.as_deref(),
+        now,
+    )
+    .await?;
+
+    let limits = Limits::new("totp_verify", ip, &challenge.user_id);
+    let mut tx = limits.write(&state.db).await?;
+
+    let Some(factor) = matched else {
+        let next_attempts = challenge.attempts + 1;
+        let burned = next_attempts >= MAX_CHALLENGE_ATTEMPTS;
+        sqlx::query(
+            "UPDATE auth_challenges
+            SET attempts = attempts + 1,
+                consumed_at = CASE WHEN attempts + 1 >= ? THEN unixepoch() ELSE consumed_at END
+            WHERE id = ? AND consumed_at IS NULL AND expires_at > unixepoch()",
+        )
+        .bind(MAX_CHALLENGE_ATTEMPTS)
+        .bind(&challenge.id)
+        .execute(&mut *tx)
+        .await?;
+        limits.record_failure(&mut tx, "auth.totp.denied").await?;
+        tx.commit().await?;
+        let mut resp = (Extension(Audited), AuthError::Unauthorized).into_response();
+        if burned {
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                challenge_cookie(&state, "").parse().unwrap(),
+            );
+        }
+        return Ok(resp);
+    };
+
+    // Atomically burn challenge.
+    let burned = sqlx::query(
+        "UPDATE auth_challenges SET consumed_at = unixepoch()
+        WHERE id = ? AND consumed_at IS NULL AND expires_at > unixepoch() AND attempts < ?",
+    )
+    .bind(&challenge.id)
+    .bind(MAX_CHALLENGE_ATTEMPTS)
+    .execute(&mut *tx)
+    .await?;
+    if burned.rows_affected() != 1 {
+        return Err(AuthError::Unauthorized);
+    }
+
+    // Atomically consume TOTP time-step (monotonic) or recovery code (single-use).
+    match factor {
+        MatchedFactor::TotpStep(step) => {
+            let step_ok = sqlx::query(
+                "INSERT INTO totp_state(user_id, last_step, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    last_step = excluded.last_step,
+                    updated_at = excluded.updated_at
+                WHERE excluded.last_step > totp_state.last_step",
+            )
+            .bind(&challenge.user_id)
+            .bind(step)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if step_ok.rows_affected() != 1 {
+                return Err(AuthError::Unauthorized);
+            }
+        }
+        MatchedFactor::RecoveryCode(rc_id) => {
+            let used = sqlx::query(
+                "UPDATE totp_recovery_codes SET used_at = unixepoch()
+                WHERE id = ? AND user_id = ? AND used_at IS NULL",
+            )
+            .bind(&rc_id)
+            .bind(&challenge.user_id)
+            .execute(&mut *tx)
+            .await?;
+            if used.rows_affected() != 1 {
+                return Err(AuthError::Unauthorized);
+            }
+        }
+    }
+
+    let (expires_at, reauthenticated_at, action) = match challenge.purpose.as_str() {
+        "login_totp" | "sso_totp" => {
+            if let Some(old_hash) = challenge.replace_session_hash.as_deref() {
+                revoke(&mut tx, old_hash).await?;
+            }
+            let act = if challenge.purpose == "sso_totp" {
+                "auth.sso.login"
+            } else {
+                "auth.login"
+            };
+            (now + 43200, None, act)
+        }
+        "reauth_totp" => {
+            let old_hash = challenge
+                .reauth_session_hash
+                .as_deref()
+                .ok_or(AuthError::Unauthorized)?;
+            let old = live_session(&mut tx, old_hash).await?;
+            if old.user.id != challenge.user_id
+                || old.user.credential_revision != challenge.credential_revision
+            {
+                return Err(AuthError::Unauthorized);
+            }
+            revoke(&mut tx, old_hash).await?;
+            (old.expires_at, Some(now), "auth.reauth")
+        }
+        _ => return Err(AuthError::Unauthorized),
+    };
+
+    let new_token = issue_session(
+        &mut tx,
+        &challenge.user_id,
+        challenge.credential_revision,
+        expires_at,
+        reauthenticated_at,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", challenge.user_id),
+        "auth.totp.verify",
+    )
+    .await?;
+    audit(&mut tx, &format!("user:{}", challenge.user_id), action).await?;
+    tx.commit().await?;
+
+    let mut resp = Json(json!({"ok": true})).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        session_cookie(&state, &new_token).parse().unwrap(),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        challenge_cookie(&state, "").parse().unwrap(),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisableTotpInput {
+    password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+}
+
+async fn totp_disable(
+    State(state): State<AppState>,
+    Extension(ip): Extension<IpAddr>,
+    headers: HeaderMap,
+    Json(input): Json<DisableTotpInput>,
+) -> Result<Response, AuthError> {
+    let key = state.crypto.as_deref().ok_or(AuthError::Unavailable)?;
+    let hash = write_token_hash(&headers)?;
+    let now = Utc::now().timestamp();
+
+    let (session, pw_hash, totp_secret_enc) = {
+        let mut conn = state.db.acquire().await?;
+        let session = live_session(&mut conn, &hash).await?;
+        require_step_up(&session, now)?;
+        let limits = Limits::new("totp_disable", ip, &session.user.id);
+        limits.check(&mut conn).await?;
+        let (pw_hash, totp_enc): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT password_hash, totp_secret_enc FROM users WHERE id = ?")
+                .bind(&session.user.id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let totp_enc = totp_enc.ok_or(AuthError::Conflict)?;
+        (session, pw_hash, totp_enc)
+    };
+
+    let limits = Limits::new("totp_disable", ip, &session.user.id);
+
+    // Require current password if user has a local password.
+    if let Some(stored_pw) = pw_hash {
+        let Some(supplied_pw) = input.password else {
+            return Err(AuthError::Invalid);
+        };
+        if supplied_pw.len() > 512 {
+            return Err(AuthError::Invalid);
+        }
+        let pw_ok = password_work(move || verify_password(&supplied_pw, Some(&stored_pw))).await?;
+        if !pw_ok {
+            let tx = limits.write(&state.db).await?;
+            return limits.failed(tx, "auth.totp.disable.denied").await;
+        }
+    }
+
+    let matched = check_factor(
+        &state.db,
+        key,
+        &session.user.id,
+        &totp_secret_enc,
+        input.code.as_deref(),
+        input.recovery_code.as_deref(),
+        now,
+    )
+    .await?;
+
+    let mut tx = limits.write(&state.db).await?;
+    let Some(factor) = matched else {
+        return limits.failed(tx, "auth.totp.disable.denied").await;
+    };
+
+    let current = live_session(&mut tx, &hash).await?;
+    require_step_up(&current, now)?;
+    if current.user.credential_revision != session.user.credential_revision {
+        return Err(AuthError::Unauthorized);
+    }
+
+    match factor {
+        MatchedFactor::TotpStep(step) => {
+            let ok = sqlx::query(
+                "INSERT INTO totp_state(user_id, last_step, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET last_step = excluded.last_step, updated_at = excluded.updated_at
+                WHERE excluded.last_step > totp_state.last_step",
+            )
+            .bind(&current.user.id)
+            .bind(step)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if ok.rows_affected() != 1 {
+                return Err(AuthError::Unauthorized);
+            }
+        }
+        MatchedFactor::RecoveryCode(rc_id) => {
+            let ok = sqlx::query(
+                "UPDATE totp_recovery_codes SET used_at = unixepoch()
+                WHERE id = ? AND user_id = ? AND used_at IS NULL",
+            )
+            .bind(&rc_id)
+            .bind(&current.user.id)
+            .execute(&mut *tx)
+            .await?;
+            if ok.rows_affected() != 1 {
+                return Err(AuthError::Unauthorized);
+            }
+        }
+    }
+
+    let updated = sqlx::query(
+        "UPDATE users SET totp_secret_enc = NULL WHERE id = ? AND active = 1 AND credential_revision = ? AND totp_secret_enc IS NOT NULL",
+    )
+    .bind(&current.user.id)
+    .bind(current.user.credential_revision)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AuthError::Conflict);
+    }
+
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE user_id = ?")
+        .bind(&current.user.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM totp_pending WHERE user_id = ?")
+        .bind(&current.user.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM totp_state WHERE user_id = ?")
+        .bind(&current.user.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let new_rev: i64 = sqlx::query_scalar("SELECT credential_revision FROM users WHERE id = ?")
+        .bind(&current.user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let new_token = issue_session(
+        &mut tx,
+        &current.user.id,
+        new_rev,
+        current.expires_at,
+        current.reauthenticated_at,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", current.user.id),
+        "auth.totp.disable",
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok((
+        [(header::SET_COOKIE, session_cookie(&state, &new_token))],
+        Json(json!({"ok": true})),
     )
         .into_response())
 }

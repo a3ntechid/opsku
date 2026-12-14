@@ -1,5 +1,8 @@
+pub mod accounts;
 pub mod auth;
 pub mod config;
+pub mod crypto;
+pub mod sso;
 
 use axum::{
     Json, Router,
@@ -39,6 +42,8 @@ pub struct AppState {
     pub hub: Arc<AgentHub>,
     public_origin: String,
     trusted_proxy_cidrs: Vec<ipnet::IpNet>,
+    crypto: Option<Arc<crypto::CryptoKey>>,
+    sso: Option<Arc<config::SsoConfig>>,
 }
 
 impl AppState {
@@ -49,6 +54,8 @@ impl AppState {
             hub: Arc::new(AgentHub::default()),
             public_origin: config::DEFAULT_ORIGIN.into(),
             trusted_proxy_cidrs: Vec::new(),
+            crypto: None,
+            sso: None,
         }
     }
 
@@ -56,6 +63,16 @@ impl AppState {
         self.public_origin = origin;
         self.trusted_proxy_cidrs = proxies;
         self
+    }
+
+    pub fn with_security_config(
+        mut self,
+        signing_key: &str,
+        sso: Option<config::SsoConfig>,
+    ) -> Result<Self, crypto::CryptoError> {
+        self.crypto = Some(Arc::new(crypto::CryptoKey::from_secret("v1", signing_key)?));
+        self.sso = sso.map(Arc::new);
+        Ok(self)
     }
 }
 
@@ -241,7 +258,10 @@ pub fn build_router(state: AppState) -> Router {
 
 pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let trimmed = base_path.trim().trim_matches('/');
-    let root = core_routes(state.clone()).nest("/opsku/api/v1/auth", auth::routes(state.clone()));
+    let root = core_routes(state.clone())
+        .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
+        .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
+        .nest("/opsku/api/v1", accounts::routes(state.clone()));
     if trimmed.is_empty() {
         return root;
     }

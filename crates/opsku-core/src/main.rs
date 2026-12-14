@@ -39,7 +39,9 @@ async fn main() {
     }
 
     let state = AppState::new(db, cfg.admin_token)
-        .with_browser_config(cfg.public_origin, cfg.trusted_proxy_cidrs);
+        .with_browser_config(cfg.public_origin, cfg.trusted_proxy_cidrs)
+        .with_security_config(&cfg.signing_key, cfg.sso)
+        .expect("failed to initialize security configuration");
     spawn_backup_scheduler(state.clone());
     let app = build_router_with_base(state, &cfg.base_path);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)

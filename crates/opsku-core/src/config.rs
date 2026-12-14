@@ -4,6 +4,7 @@ use thiserror::Error;
 use url::Url;
 
 pub const DEFAULT_ORIGIN: &str = "https://busyratech.web.id";
+pub const SSO_CALLBACK_PATH: &str = "/opsku/api/v1/auth/busyra/callback";
 
 const FORBIDDEN_PLACEHOLDERS: &[&str] = &[
     "changeme",
@@ -32,6 +33,172 @@ pub enum ConfigError {
     InvalidOrigin,
     #[error("invalid OPSKU_TRUSTED_PROXY_CIDRS (expected exact proxy hosts as /32 or /128)")]
     InvalidProxy,
+    #[error("invalid Busyra SSO configuration: {0}")]
+    InvalidSsoConfig(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct SsoConfig {
+    pub issuer_url: Url,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: Url,
+    pub auto_provision_domain: Option<String>,
+}
+
+fn is_valid_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+fn clean_url_base(raw: &str, allow_loopback_http: bool) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw.trim()).map_err(|_| ConfigError::InvalidSsoConfig("malformed URL"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidSsoConfig(
+            "URL must not contain credentials, query, or fragment",
+        ));
+    }
+    let scheme_ok = url.scheme() == "https"
+        || (allow_loopback_http && url.scheme() == "http" && is_loopback_host(&url));
+    if !scheme_ok {
+        return Err(ConfigError::InvalidSsoConfig("URL must use HTTPS"));
+    }
+    Ok(url)
+}
+
+impl SsoConfig {
+    pub fn from_lookup<F>(lookup: &F, public_origin: &str) -> Result<Option<Self>, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let opt = |k: &str| {
+            lookup(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let issuer_raw = opt("OPSKU_BUSYRA_SSO_URL");
+        let client_id = opt("OPSKU_BUSYRA_CLIENT_ID");
+        let client_secret = opt("OPSKU_BUSYRA_CLIENT_SECRET");
+        let redirect_raw = opt("OPSKU_BUSYRA_REDIRECT_URI");
+        let domain_raw = opt("OPSKU_SSO_AUTO_PROVISION_DOMAIN");
+
+        if issuer_raw.is_none()
+            && client_id.is_none()
+            && client_secret.is_none()
+            && redirect_raw.is_none()
+            && domain_raw.is_none()
+        {
+            return Ok(None);
+        }
+
+        let issuer_raw = issuer_raw.ok_or(ConfigError::InvalidSsoConfig(
+            "all SSO vars required when enabled (missing OPSKU_BUSYRA_SSO_URL)",
+        ))?;
+        let client_id = client_id.ok_or(ConfigError::InvalidSsoConfig(
+            "all SSO vars required when enabled (missing OPSKU_BUSYRA_CLIENT_ID)",
+        ))?;
+        let client_secret = client_secret.ok_or(ConfigError::InvalidSsoConfig(
+            "all SSO vars required when enabled (missing OPSKU_BUSYRA_CLIENT_SECRET)",
+        ))?;
+        let redirect_raw = redirect_raw.ok_or(ConfigError::InvalidSsoConfig(
+            "all SSO vars required when enabled (missing OPSKU_BUSYRA_REDIRECT_URI)",
+        ))?;
+
+        let issuer_url = clean_url_base(&issuer_raw, false)?;
+        let redirect_uri = clean_url_base(&redirect_raw, false)?;
+        if redirect_uri.origin().ascii_serialization() != public_origin
+            || redirect_uri.path() != SSO_CALLBACK_PATH
+        {
+            return Err(ConfigError::InvalidSsoConfig(
+                "redirect URI must match public origin and callback path",
+            ));
+        }
+
+        let auto_provision_domain = match domain_raw {
+            Some(raw) => {
+                let d = raw.to_ascii_lowercase();
+                if !is_valid_domain(&d) {
+                    return Err(ConfigError::InvalidSsoConfig(
+                        "invalid OPSKU_SSO_AUTO_PROVISION_DOMAIN",
+                    ));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+
+        Ok(Some(Self {
+            issuer_url,
+            client_id,
+            client_secret,
+            redirect_uri,
+            auto_provision_domain,
+        }))
+    }
+
+    pub fn new_for_loopback_test(
+        issuer_url: &str,
+        client_id: &str,
+        client_secret: &str,
+        redirect_uri: &str,
+        auto_provision_domain: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let issuer_url = clean_url_base(issuer_url, true)?;
+        let redirect_uri = clean_url_base(redirect_uri, true)?;
+        if !is_loopback_host(&issuer_url) || !is_loopback_host(&redirect_uri) {
+            return Err(ConfigError::InvalidSsoConfig(
+                "loopback test helper only accepts loopback hosts",
+            ));
+        }
+        if redirect_uri.path() != SSO_CALLBACK_PATH {
+            return Err(ConfigError::InvalidSsoConfig(
+                "redirect URI must use callback path",
+            ));
+        }
+        let auto_provision_domain = match auto_provision_domain {
+            Some(raw) => {
+                let d = raw.trim().to_ascii_lowercase();
+                if !is_valid_domain(&d) {
+                    return Err(ConfigError::InvalidSsoConfig("invalid domain"));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+        Ok(Self {
+            issuer_url,
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            redirect_uri,
+            auto_provision_domain,
+        })
+    }
+
+    pub fn normalized_issuer(&self) -> String {
+        self.issuer_url.as_str().trim_end_matches('/').to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +210,7 @@ pub struct CoreConfig {
     pub base_path: String,
     pub public_origin: String,
     pub trusted_proxy_cidrs: Vec<IpNet>,
+    pub sso: Option<SsoConfig>,
 }
 
 fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
@@ -122,17 +290,15 @@ impl CoreConfig {
         let local_http = url.scheme() == "http"
             && bind_addr.ip().is_loopback()
             && trusted_proxy_cidrs.is_empty()
-            && match url.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
+            && is_loopback_host(&url);
         if url.origin().ascii_serialization() != public_origin
             || public_origin.contains('*')
             || (url.scheme() != "https" && !local_http)
         {
             return Err(ConfigError::InvalidOrigin);
         }
+
+        let sso = SsoConfig::from_lookup(&lookup, &public_origin)?;
 
         Ok(Self {
             public_origin,
@@ -142,6 +308,7 @@ impl CoreConfig {
             signing_key,
             admin_token,
             base_path,
+            sso,
         })
     }
 }
@@ -189,6 +356,7 @@ mod tests {
         ])
         .expect("loopback default");
         assert!(cfg.bind_addr.ip().is_loopback());
+        assert!(cfg.sso.is_none());
 
         let err = load(&[
             ("OPSKU_SIGNING_KEY", STRONG_KEY),
