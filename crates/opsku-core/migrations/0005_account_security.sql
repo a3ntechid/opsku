@@ -14,10 +14,12 @@ CREATE TABLE totp_state (
 CREATE TABLE totp_recovery_codes (
     id TEXT PRIMARY KEY NOT NULL,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    lookup_hash TEXT NOT NULL,
     code_hash TEXT NOT NULL,
     used_at INTEGER,
     created_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX recovery_codes_lookup ON totp_recovery_codes(user_id, lookup_hash);
 CREATE INDEX recovery_codes_by_user ON totp_recovery_codes(user_id, used_at);
 
 CREATE TABLE auth_challenges (

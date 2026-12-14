@@ -709,7 +709,8 @@ async fn factor_survives_restart() {
     let reauth_ch = find_cookie(&reauth_start, "opsku_challenge").unwrap();
     let reauth_done = send(
         &router3,
-        json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &reauth_ch),
+        json_req("POST", "/opsku/api/v1/auth/totp/verify")
+            .header("cookie", format!("{adm_s}; {reauth_ch}")),
         json!({"recovery_code": recovery_codes[2]}),
     )
     .await;
@@ -736,16 +737,25 @@ async fn factor_survives_restart() {
     );
     assert!(resolve(&state3, &old_key_headers).await.is_err());
 
-    // Viewer logs in, creates key requesting write scope -> write attempt returns 403.
+    // Viewer cannot mint a write-scoped API key (403); a read-scoped key attempting a write returns 403.
     let v_login = login_password(&router3, OP_EMAIL, OP_PASSWORD).await;
     let v_cookie = find_cookie(&v_login, "opsku_session").unwrap();
     let v_csrf = csrf_of(&router3, &v_cookie).await;
+    let v_write_key_res = send(
+        &router3,
+        json_req("POST", "/opsku/api/v1/api-keys")
+            .header("cookie", &v_cookie)
+            .header("x-opsku-csrf", &v_csrf),
+        json!({"name": "viewer-write-key", "scopes": ["read", "write"]}),
+    )
+    .await;
+    assert_eq!(v_write_key_res.status(), StatusCode::FORBIDDEN);
     let v_key_res = send(
         &router3,
         json_req("POST", "/opsku/api/v1/api-keys")
             .header("cookie", &v_cookie)
             .header("x-opsku-csrf", &v_csrf),
-        json!({"name": "viewer-key", "scopes": ["read", "write"]}),
+        json!({"name": "viewer-key", "scopes": ["read"]}),
     )
     .await;
     assert_eq!(v_key_res.status(), StatusCode::CREATED);
@@ -1256,7 +1266,8 @@ async fn totp_setup_challenge_expiry_and_burn() {
     let re_ch = find_cookie(&re, "opsku_challenge").unwrap();
     let re_ok = send(
         &router,
-        json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &re_ch),
+        json_req("POST", "/opsku/api/v1/auth/totp/verify")
+            .header("cookie", format!("{sess2}; {re_ch}")),
         json!({"recovery_code": recovery_codes[0]}),
     )
     .await;
@@ -1521,13 +1532,20 @@ async fn api_keys_lifecycle_and_scopes() {
     .await;
     let adm_csrf = csrf_of(&router, &adm_cookie).await;
 
-    // Forbidden scopes rejected.
+    // Unknown and forbidden scopes rejected by strict allowlist.
     for bad_scope in [
         "admin",
         "shell",
+        "pty",
         "secret:reveal",
         "approvals",
         "users:write",
+        "identity:write",
+        "keys:write",
+        "role:write",
+        "rbac:read",
+        "invites:write",
+        "unknown:scope",
         "*",
     ] {
         let res = send(
@@ -1633,4 +1651,666 @@ async fn api_keys_lifecycle_and_scopes() {
     .await;
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
     assert!(resolve(&state, &headers).await.is_err());
+
+    // Simulate a legacy/tampered DB row holding unknown/write scopes for a viewer: resolve strips them strictly via allowlist.
+    let v_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO users(id, name, email, role, active) VALUES (?, 'V2', 'v2@example.test', 'viewer', 1)",
+    )
+    .bind(&v_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let forced_key = format!("opsku_usr_{}", Uuid::new_v4().simple());
+    let forced_hash = format!("{:x}", Sha256::digest(forced_key.as_bytes()));
+    sqlx::query(
+        "INSERT INTO api_keys(id, user_id, credential_revision, name, prefix, key_hash, scopes_json, max_role, created_at, expires_at)
+        VALUES (?, ?, 1, 'forced', 'opsku_usr_test', ?, ?, 'admin', unixepoch(), unixepoch() + 3600)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&v_id)
+    .bind(&forced_hash)
+    .bind(r#"["read","write","unknown:scope","keys:write","invites:write","rbac:read"]"#)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut fh = HeaderMap::new();
+    fh.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {forced_key}").parse().unwrap(),
+    );
+    let fctx = resolve(&state, &fh).await.unwrap();
+    assert_eq!(fctx.role, "viewer");
+    assert_eq!(fctx.scopes, vec!["read".to_string()]);
+}
+
+#[test]
+fn crypto_key_rotation_and_retired_validation() {
+    let old_secret = "v1-secret-material-0123456789abcdef";
+    let new_secret = "v2-secret-material-fedcba9876543210";
+
+    let old_key = CryptoKey::from_secret("v1", old_secret).unwrap();
+    let old_ct = seal(&old_key, "users", "u1", "totp_secret_enc", b"totp-seed").unwrap();
+
+    // Strict validation on with_retired_key.
+    let base = CryptoKey::from_secret("v2", new_secret).unwrap();
+    assert!(base.clone().with_retired_key("", old_secret).is_err());
+    assert!(base.clone().with_retired_key("   ", old_secret).is_err());
+    assert!(base.clone().with_retired_key("v1:bad", old_secret).is_err());
+    assert!(base.clone().with_retired_key("v1 bad", old_secret).is_err());
+    assert!(base.clone().with_retired_key("v1", "too-short").is_err());
+    assert!(base.clone().with_retired_key("v2", old_secret).is_err());
+    let rotated = base.with_retired_key(" v1 ", old_secret).unwrap();
+    assert!(rotated.clone().with_retired_key("v1", old_secret).is_err());
+
+    // Opens legacy v1 ciphertext and rejects wrong AAD or unknown key_id.
+    assert_eq!(
+        open(&rotated, "users", "u1", "totp_secret_enc", &old_ct).unwrap(),
+        b"totp-seed"
+    );
+    assert!(open(&rotated, "users", "u2", "totp_secret_enc", &old_ct).is_err());
+    assert!(
+        open(
+            &rotated,
+            "users",
+            "u1",
+            "totp_secret_enc",
+            "v1:v0:AAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAA"
+        )
+        .is_err()
+    );
+
+    // New seals use active key v2.
+    let new_ct = seal(&rotated, "users", "u1", "totp_secret_enc", b"totp-seed-2").unwrap();
+    assert!(new_ct.starts_with("v1:v2:"));
+    assert_eq!(
+        open(&rotated, "users", "u1", "totp_secret_enc", &new_ct).unwrap(),
+        b"totp-seed-2"
+    );
+}
+
+#[tokio::test]
+async fn recovery_code_uses_indexed_hmac_lookup() {
+    let f = Fixture::new();
+    let state = f.state(None).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    let s = reauth_password(
+        &router,
+        &find_cookie(
+            &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+            "opsku_session",
+        )
+        .unwrap(),
+        ADMIN_PASSWORD,
+    )
+    .await;
+    let csrf = csrf_of(&router, &s).await;
+    let setup = json_body(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/setup")
+                .header("cookie", &s)
+                .header("x-opsku-csrf", &csrf),
+            json!({}),
+        )
+        .await,
+    )
+    .await;
+    let secret = base32_decode(setup["secret"].as_str().unwrap());
+    let enable = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/totp/enable")
+            .header("cookie", &s)
+            .header("x-opsku-csrf", &csrf),
+        json!({"code": totp_at_step(&secret, current_step() - 1)}),
+    )
+    .await;
+    assert_eq!(enable.status(), 200);
+    let codes: Vec<String> = json_body(enable).await["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+
+    // Verify lookup_hash column exists, is non-empty, unique, and distinct from raw code & code_hash.
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT lookup_hash, code_hash FROM totp_recovery_codes")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), codes.len());
+    for (lh, ch) in &rows {
+        assert!(!lh.is_empty());
+        assert_ne!(lh, ch);
+    }
+
+    // Wrong recovery code fails; valid code succeeds once and fails on replay.
+    let ch1 = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_challenge",
+    )
+    .unwrap();
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &ch1),
+            json!({"recovery_code": "AAAA-BBBB-CCCC-DDDD"}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &ch1),
+            json!({"recovery_code": codes[0]}),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let ch2 = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_challenge",
+    )
+    .unwrap();
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &ch2),
+            json!({"recovery_code": codes[0]}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn accounts_denials_are_audited() {
+    let f = Fixture::new();
+    let state = f.state(None).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    let count_denials = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_logs WHERE action = 'accounts.denied'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+    };
+
+    let before = count_denials().await;
+    // Unauthenticated /api-keys -> 401
+    assert_eq!(
+        send(&router, req("GET", "/opsku/api/v1/api-keys"), Value::Null)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // System token on /users -> 403
+    assert_eq!(
+        send(
+            &router,
+            req("GET", "/opsku/api/v1/users").header("authorization", format!("Bearer {MACHINE}")),
+            Value::Null,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let adm_cookie = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_session",
+    )
+    .unwrap();
+    let adm_csrf = csrf_of(&router, &adm_cookie).await;
+    // Missing step-up on POST /users -> 403
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/users")
+                .header("cookie", &adm_cookie)
+                .header("x-opsku-csrf", &adm_csrf),
+            json!({"name":"U","email":"u@example.test","password":"synthetic-user-pass123","role":"viewer"}),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Bad Origin on POST /api-keys -> 403
+    assert_eq!(
+        send(
+            &router,
+            req("POST", "/opsku/api/v1/api-keys")
+                .header("origin", "https://evil.example.test")
+                .header("content-type", "application/json")
+                .header("cookie", &adm_cookie)
+                .header("x-opsku-csrf", &adm_csrf),
+            json!({"name":"k","scopes":["read"]}),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Bad CSRF on POST /api-keys -> 403
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/api-keys")
+                .header("cookie", &adm_cookie)
+                .header("x-opsku-csrf", "bad-csrf"),
+            json!({"name":"k","scopes":["read"]}),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let after = count_denials().await;
+    assert_eq!(
+        after - before,
+        5,
+        "every 4xx denial on accounts routes must be audited"
+    );
+}
+
+#[tokio::test]
+async fn sso_start_rate_limit_and_link_preauth() {
+    let f = Fixture::new();
+    let (issuer_url, _issuer_state, _handle) = spawn_mock_issuer().await;
+    let state = f.state(Some(test_sso_config(&issuer_url, None))).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    let count_states = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sso_states")
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+    };
+
+    // Anonymous ?mode=link must fail 401 without inserting into sso_states.
+    assert_eq!(
+        send(
+            &router,
+            req("GET", "/opsku/api/v1/auth/busyra/start?mode=link"),
+            Value::Null,
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(count_states().await, 0);
+
+    // Non-stepped-up ?mode=link must fail 403 without inserting into sso_states.
+    let s = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_session",
+    )
+    .unwrap();
+    assert_eq!(
+        send(
+            &router,
+            req("GET", "/opsku/api/v1/auth/busyra/start?mode=link").header("cookie", &s),
+            Value::Null,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(count_states().await, 0);
+
+    // Per-IP rate limit blocks flooding /auth/busyra/start with 429 + Retry-After.
+    let mut limited = None;
+    for _ in 0..25 {
+        let res = send(
+            &router,
+            req("GET", "/opsku/api/v1/auth/busyra/start"),
+            Value::Null,
+        )
+        .await;
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(res);
+            break;
+        }
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+    let lim = limited.expect("expected 429 rate limit on /auth/busyra/start");
+    assert!(lim.headers().contains_key(header::RETRY_AFTER));
+    assert!(count_states().await <= 20);
+}
+
+#[tokio::test]
+async fn reauth_totp_requires_matching_session_cookie() {
+    let f = Fixture::new();
+    let state = f.state(None).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    let s1 = reauth_password(
+        &router,
+        &find_cookie(
+            &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+            "opsku_session",
+        )
+        .unwrap(),
+        ADMIN_PASSWORD,
+    )
+    .await;
+    let csrf1 = csrf_of(&router, &s1).await;
+    let setup = json_body(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/setup")
+                .header("cookie", &s1)
+                .header("x-opsku-csrf", &csrf1),
+            json!({}),
+        )
+        .await,
+    )
+    .await;
+    let secret = base32_decode(setup["secret"].as_str().unwrap());
+    let step = current_step();
+    let en = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/totp/enable")
+            .header("cookie", &s1)
+            .header("x-opsku-csrf", &csrf1),
+        json!({"code": totp_at_step(&secret, step - 1)}),
+    )
+    .await;
+    let s1 = find_cookie(&en, "opsku_session").unwrap();
+    let codes: Vec<String> = json_body(en).await["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+
+    // Create a second independent session s2.
+    let ch2 = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_challenge",
+    )
+    .unwrap();
+    let s2 = find_cookie(
+        &send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &ch2),
+            json!({"recovery_code": codes[0]}),
+        )
+        .await,
+        "opsku_session",
+    )
+    .unwrap();
+
+    // Initiate reauth_totp on s1.
+    let csrf1 = csrf_of(&router, &s1).await;
+    let re = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/reauth")
+            .header("cookie", &s1)
+            .header("x-opsku-csrf", &csrf1),
+        json!({"password": ADMIN_PASSWORD}),
+    )
+    .await;
+    let re_ch = find_cookie(&re, "opsku_challenge").unwrap();
+
+    // Missing opsku_session cookie -> 401.
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &re_ch),
+            json!({"recovery_code": codes[1]}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // Mismatched opsku_session cookie (s2) -> 401.
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify")
+                .header("cookie", format!("{s2}; {re_ch}")),
+            json!({"recovery_code": codes[1]}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // Matching opsku_session cookie (s1) -> 200, revokes s1, preserves s2.
+    let ok = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/totp/verify")
+            .header("cookie", format!("{s1}; {re_ch}")),
+        json!({"recovery_code": codes[1]}),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let s1_new = find_cookie(&ok, "opsku_session").unwrap();
+    assert_eq!(me(&router, &s1).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&router, &s2).await.0, StatusCode::OK);
+    assert_eq!(me(&router, &s1_new).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sso_login_replaces_only_presented_session() {
+    let f = Fixture::new();
+    let (issuer_url, issuer_state, _handle) = spawn_mock_issuer().await;
+    let state = f.state(Some(test_sso_config(&issuer_url, None))).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    // 1. Non-TOTP SSO user with two sessions (s_browser elevated, s_other).
+    sqlx::query(
+        "UPDATE users SET email_verified = 1, issuer = ?, subject = 'adm-sso-sub' WHERE email = ?",
+    )
+    .bind(issuer_url.trim_end_matches('/'))
+    .bind(ADMIN_EMAIL)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let s_browser = reauth_password(
+        &router,
+        &find_cookie(
+            &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+            "opsku_session",
+        )
+        .unwrap(),
+        ADMIN_PASSWORD,
+    )
+    .await;
+    let s_other = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_session",
+    )
+    .unwrap();
+    *issuer_state.next_identity.lock().unwrap() = MockIdentity {
+        sub: "adm-sso-sub".into(),
+        iss: None,
+        email: ADMIN_EMAIL.into(),
+        email_verified: true,
+        name: "Admin".into(),
+    };
+    let (cb, ck, _) = sso_start_and_follow(&router, &issuer_url, Some(&s_browser), None).await;
+    let res = send(
+        &router,
+        req("GET", &cb).header("cookie", format!("{ck}; {s_browser}")),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let s_fresh = find_cookie(&res, "opsku_session").unwrap();
+    assert_eq!(me(&router, &s_browser).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&router, &s_other).await.0, StatusCode::OK);
+    let (_, fresh_me) = me(&router, &s_fresh).await;
+    assert_eq!(fresh_me.get("reauthenticated_at"), Some(&Value::Null));
+
+    // 2. TOTP-enabled SSO user: old session stays alive until TOTP verify, then only presented session is revoked.
+    let s_elev = reauth_password(&router, &s_fresh, ADMIN_PASSWORD).await;
+    let csrf_elev = csrf_of(&router, &s_elev).await;
+    let setup = json_body(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/setup")
+                .header("cookie", &s_elev)
+                .header("x-opsku-csrf", &csrf_elev),
+            json!({}),
+        )
+        .await,
+    )
+    .await;
+    let secret = base32_decode(setup["secret"].as_str().unwrap());
+    let step = current_step();
+    let en = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/totp/enable")
+            .header("cookie", &s_elev)
+            .header("x-opsku-csrf", &csrf_elev),
+        json!({"code": totp_at_step(&secret, step - 1)}),
+    )
+    .await;
+    let s_t_browser = find_cookie(&en, "opsku_session").unwrap();
+    let codes: Vec<String> = json_body(en).await["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let ch_other = find_cookie(
+        &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+        "opsku_challenge",
+    )
+    .unwrap();
+    let s_t_other = find_cookie(
+        &send(
+            &router,
+            json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &ch_other),
+            json!({"recovery_code": codes[0]}),
+        )
+        .await,
+        "opsku_session",
+    )
+    .unwrap();
+
+    let (cb2, ck2, _) = sso_start_and_follow(&router, &issuer_url, Some(&s_t_browser), None).await;
+    let sso_ch_res = send(
+        &router,
+        req("GET", &cb2).header("cookie", format!("{ck2}; {s_t_browser}")),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(sso_ch_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        sso_ch_res.headers()[header::LOCATION].to_str().unwrap(),
+        "/opsku/login?step=totp"
+    );
+    let sso_ch = find_cookie(&sso_ch_res, "opsku_challenge").unwrap();
+    // Old session still valid before TOTP verify.
+    assert_eq!(me(&router, &s_t_browser).await.0, StatusCode::OK);
+    let v_done = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/auth/totp/verify").header("cookie", &sso_ch),
+        json!({"code": totp_at_step(&secret, step)}),
+    )
+    .await;
+    assert_eq!(v_done.status(), StatusCode::OK);
+    let s_t_fresh = find_cookie(&v_done, "opsku_session").unwrap();
+    assert_eq!(me(&router, &s_t_browser).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&router, &s_t_other).await.0, StatusCode::OK);
+    let (_, t_fresh_me) = me(&router, &s_t_fresh).await;
+    assert_eq!(t_fresh_me.get("reauthenticated_at"), Some(&Value::Null));
+}
+
+#[tokio::test]
+async fn admin_mutation_rechecks_role_and_step_up_in_tx() {
+    let f = Fixture::new();
+    let state = f.state(None).await;
+    let router = app(&state);
+    bootstrap_admin(&f, &router).await;
+
+    let adm1 = reauth_password(
+        &router,
+        &find_cookie(
+            &login_password(&router, ADMIN_EMAIL, ADMIN_PASSWORD).await,
+            "opsku_session",
+        )
+        .unwrap(),
+        ADMIN_PASSWORD,
+    )
+    .await;
+    let csrf1 = csrf_of(&router, &adm1).await;
+
+    // Create a second admin so the first can be demoted concurrently.
+    let create_adm2 = send(
+        &router,
+        json_req("POST", "/opsku/api/v1/users")
+            .header("cookie", &adm1)
+            .header("x-opsku-csrf", &csrf1),
+        json!({"name":"Admin2","email":"adm2@example.test","password":"synthetic-admin2-pass","role":"admin"}),
+    )
+    .await;
+    assert_eq!(create_adm2.status(), StatusCode::CREATED);
+    let adm1_id: String = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(ADMIN_EMAIL)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+
+    let adm2 = reauth_password(
+        &router,
+        &find_cookie(
+            &login_password(&router, "adm2@example.test", "synthetic-admin2-pass").await,
+            "opsku_session",
+        )
+        .unwrap(),
+        "synthetic-admin2-pass",
+    )
+    .await;
+    let csrf2 = csrf_of(&router, &adm2).await;
+
+    // Concurrent: adm2 demotes adm1 while adm1 tries to invite a user.
+    // Either adm1's invite commits before demotion (201) OR is rejected inside BEGIN IMMEDIATE (401/403).
+    // Never may an unauthorized user exist after adm1 was demoted.
+    let (r_demote, r_invite) = tokio::join!(
+        send(
+            &router,
+            json_req("PATCH", &format!("/opsku/api/v1/users/{adm1_id}"))
+                .header("cookie", &adm2)
+                .header("x-opsku-csrf", &csrf2),
+            json!({"role": "viewer"}),
+        ),
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/users/invites")
+                .header("cookie", &adm1)
+                .header("x-opsku-csrf", &csrf1),
+            json!({"email": "race@example.test", "role": "admin"}),
+        ),
+    );
+    assert_eq!(r_demote.status(), StatusCode::OK);
+    assert!(matches!(
+        r_invite.status(),
+        StatusCode::CREATED | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ));
+    // Subsequent call with adm1 MUST fail.
+    assert_eq!(
+        send(
+            &router,
+            json_req("POST", "/opsku/api/v1/users/invites")
+                .header("cookie", &adm1)
+                .header("x-opsku-csrf", &csrf1),
+            json!({"email": "after@example.test", "role": "viewer"}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

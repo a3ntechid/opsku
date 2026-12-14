@@ -642,22 +642,18 @@ pub(crate) fn min_role(a: &str, b: &str) -> &'static str {
     }
 }
 
-pub(crate) fn is_forbidden_api_scope(scope: &str) -> bool {
-    let s = scope.trim().to_ascii_lowercase();
-    s.is_empty()
-        || s == "*"
-        || s == "admin"
-        || s.starts_with("admin:")
-        || s.starts_with("users")
-        || s.contains("shell")
-        || s.contains("pty")
-        || s.contains("secret")
-        || s.contains("approv")
-}
+pub(crate) const ALLOWED_API_READ_SCOPES: &[&str] =
+    &["read", "nodes:read", "compose:lint", "backups:read"];
+pub(crate) const ALLOWED_API_WRITE_SCOPES: &[&str] = &["write", "nodes:write", "backups:write"];
 
-fn is_write_scope(scope: &str) -> bool {
-    let s = scope.trim().to_ascii_lowercase();
-    s == "write" || s.ends_with(":write") || s.ends_with(":exec") || s.ends_with(":delete")
+pub(crate) fn is_allowed_api_scope_for_role(scope: &str, role: &str) -> bool {
+    if ALLOWED_API_READ_SCOPES.contains(&scope) {
+        return true;
+    }
+    if ALLOWED_API_WRITE_SCOPES.contains(&scope) {
+        return matches!(role, "operator" | "admin");
+    }
+    false
 }
 
 #[derive(sqlx::FromRow)]
@@ -693,8 +689,8 @@ async fn resolve_api_key(db: &SqlitePool, raw_key: &str) -> Result<AuthContext, 
     let issued: Vec<String> = serde_json::from_str(&row.scopes_json).unwrap_or_default();
     let scopes = issued
         .into_iter()
-        .filter(|s| !is_forbidden_api_scope(s))
-        .filter(|s| effective_role != "viewer" || !is_write_scope(s))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_allowed_api_scope_for_role(s, &effective_role))
         .collect();
 
     Ok(AuthContext {
@@ -794,7 +790,7 @@ pub(crate) fn write_token_hash(headers: &HeaderMap) -> Result<String, AuthError>
     Ok(sha256_hex(token.as_bytes()))
 }
 
-async fn revoke(conn: &mut SqliteConnection, hash: &str) -> Result<(), AuthError> {
+pub(crate) async fn revoke(conn: &mut SqliteConnection, hash: &str) -> Result<(), AuthError> {
     let result = sqlx::query(
         "UPDATE user_sessions SET revoked_at=unixepoch() WHERE token_hash=? AND revoked_at IS NULL",
     )
@@ -804,6 +800,42 @@ async fn revoke(conn: &mut SqliteConnection, hash: &str) -> Result<(), AuthError
     if result.rows_affected() != 1 {
         return Err(AuthError::Unauthorized);
     }
+    Ok(())
+}
+
+pub(crate) async fn check_sso_start_rate_limit(
+    db: &SqlitePool,
+    ip: IpAddr,
+    now: i64,
+) -> Result<(), AuthError> {
+    const WINDOW_SECS: i64 = 60;
+    const MAX_STARTS_PER_WINDOW: i64 = 20;
+    let bucket = sha256_hex(format!("sso_start:ip:{ip}").as_bytes());
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM auth_limits WHERE bucket = ? AND failed_at <= ?")
+        .bind(&bucket)
+        .bind(now - WINDOW_SECS)
+        .execute(&mut *tx)
+        .await?;
+    let (count, oldest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT count(*), min(failed_at) FROM auth_limits WHERE bucket = ? AND failed_at > ?",
+    )
+    .bind(&bucket)
+    .bind(now - WINDOW_SECS)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count >= MAX_STARTS_PER_WINDOW {
+        let wait = oldest
+            .map(|o| (o + WINDOW_SECS - now).max(1))
+            .unwrap_or(WINDOW_SECS);
+        return Err(AuthError::Limited(wait));
+    }
+    sqlx::query("INSERT INTO auth_limits(bucket, failed_at, blocked_until) VALUES (?, ?, 0)")
+        .bind(&bucket)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1214,6 +1246,19 @@ async fn totp_enable(
 
     let recovery_codes = generate_recovery_codes();
     let plain_for_hash = recovery_codes.clone();
+    let mut lookup_hashes = Vec::with_capacity(recovery_codes.len());
+    for c in &recovery_codes {
+        let norm = normalize_recovery_code(c).ok_or(AuthError::Unavailable)?;
+        lookup_hashes.push(
+            crypto::lookup_mac(
+                key,
+                "totp_recovery_codes",
+                &session.user.id,
+                norm.as_bytes(),
+            )
+            .map_err(|_| AuthError::Unavailable)?,
+        );
+    }
     let hashed_codes = password_work(move || {
         let mut out = Vec::with_capacity(plain_for_hash.len());
         for c in &plain_for_hash {
@@ -1259,12 +1304,13 @@ async fn totp_enable(
         .bind(&current.user.id)
         .execute(&mut *tx)
         .await?;
-    for code_hash in hashed_codes {
+    for (lookup_hash, code_hash) in lookup_hashes.into_iter().zip(hashed_codes) {
         sqlx::query(
-            "INSERT INTO totp_recovery_codes(id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO totp_recovery_codes(id, user_id, lookup_hash, code_hash, created_at) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(&current.user.id)
+        .bind(lookup_hash)
         .bind(code_hash)
         .bind(now)
         .execute(&mut *tx)
@@ -1346,27 +1392,34 @@ async fn check_factor(
             let Some(norm) = normalize_recovery_code(raw_rc) else {
                 return Ok(None);
             };
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL",
-            )
-            .bind(user_id)
-            .fetch_all(db)
-            .await?;
-            if rows.is_empty() {
-                return Ok(None);
-            }
-            let matched = password_work(move || {
-                let mut found = None;
-                for (id, hash) in rows {
-                    if let Ok(parsed) = PasswordHash::new(&hash)
-                        && Argon2::default()
-                            .verify_password(norm.as_bytes(), &parsed)
-                            .is_ok()
-                    {
-                        found = Some(id);
-                    }
+            let candidates =
+                crypto::lookup_mac_candidates(key, "totp_recovery_codes", user_id, norm.as_bytes())
+                    .map_err(|_| AuthError::Unavailable)?;
+            let mut row: Option<(String, String)> = None;
+            for lh in &candidates {
+                if let Some(found) = sqlx::query_as(
+                    "SELECT id, code_hash FROM totp_recovery_codes
+                    WHERE user_id = ? AND lookup_hash = ? AND used_at IS NULL",
+                )
+                .bind(user_id)
+                .bind(lh)
+                .fetch_optional(db)
+                .await?
+                {
+                    row = Some(found);
+                    break;
                 }
-                Ok(found)
+            }
+            let Some((id, hash)) = row else {
+                return Ok(None);
+            };
+            let matched = password_work(move || {
+                let valid = PasswordHash::new(&hash).ok().is_some_and(|parsed| {
+                    Argon2::default()
+                        .verify_password(norm.as_bytes(), &parsed)
+                        .is_ok()
+                });
+                Ok(valid.then_some(id))
             })
             .await?;
             Ok(matched.map(MatchedFactor::RecoveryCode))
@@ -1409,6 +1462,18 @@ async fn totp_verify(
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(AuthError::Unauthorized)?;
+
+        if ch.purpose == "reauth_totp" {
+            let expected_hash = ch
+                .reauth_session_hash
+                .as_deref()
+                .ok_or(AuthError::Unauthorized)?;
+            let presented_token = session_token(&headers)?.ok_or(AuthError::Unauthorized)?;
+            let presented_hash = sha256_hex(presented_token.as_bytes());
+            if !bool::from(presented_hash.as_bytes().ct_eq(expected_hash.as_bytes())) {
+                return Err(AuthError::Unauthorized);
+            }
+        }
 
         let limits = Limits::new("totp_verify", ip, &ch.user_id);
         limits.check(&mut conn).await?;

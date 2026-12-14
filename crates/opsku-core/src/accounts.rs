@@ -1,9 +1,10 @@
 use crate::{
     AppState,
     auth::{
-        AuthContext, AuthError, AuthKind, Session, audit, hash_password, is_forbidden_api_scope,
-        live_session, normalize_email, password_work, require_step_up, resolve, security_headers,
-        single_header, validate_password, write_token_hash,
+        Audited, AuthContext, AuthError, AuthKind, Session, audit, hash_password,
+        is_allowed_api_scope_for_role, live_session, normalize_email, password_work,
+        require_step_up, resolve, security_headers, single_header, validate_password,
+        write_token_hash,
     },
 };
 use axum::{
@@ -11,13 +12,14 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
 use chrono::Utc;
 use opsku_protocol::{generate_nonce_b64, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 const DEFAULT_API_KEY_TTL_SECS: i64 = 30 * 86400;
@@ -42,8 +44,17 @@ pub fn routes(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn account_headers(State(_state): State<AppState>, req: Request, next: Next) -> Response {
+async fn account_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
+    if res.status().is_client_error() && res.extensions().get::<Audited>().is_none() {
+        let recorded = match state.db.acquire().await {
+            Ok(mut conn) => audit(&mut conn, "anonymous", "accounts.denied").await,
+            Err(_) => Err(AuthError::Unavailable),
+        };
+        if let Err(err) = recorded {
+            res = err.into_response();
+        }
+    }
     security_headers(&mut res);
     res
 }
@@ -78,7 +89,7 @@ async fn require_admin_session(
     headers: &HeaderMap,
     method: Method,
     need_step_up: bool,
-) -> Result<(AuthContext, Option<Session>), AuthError> {
+) -> Result<(AuthContext, Option<String>), AuthError> {
     let (ctx, session_hash) = require_human_session(state, headers, method).await?;
     if ctx.role != "admin" {
         return Err(AuthError::Forbidden);
@@ -88,9 +99,22 @@ async fn require_admin_session(
         let mut conn = state.db.acquire().await?;
         let session = live_session(&mut conn, &hash).await?;
         require_step_up(&session, Utc::now().timestamp())?;
-        return Ok((ctx, Some(session)));
+        return Ok((ctx, Some(hash)));
     }
-    Ok((ctx, None))
+    Ok((ctx, session_hash))
+}
+
+async fn recheck_admin_in_tx(
+    tx: &mut SqliteConnection,
+    session_hash: &str,
+    now: i64,
+) -> Result<Session, AuthError> {
+    let session = live_session(tx, session_hash).await?;
+    if session.user.role != "admin" {
+        return Err(AuthError::Forbidden);
+    }
+    require_step_up(&session, now)?;
+    Ok(session)
 }
 
 fn is_valid_role(role: &str) -> bool {
@@ -144,7 +168,8 @@ async fn create_user(
     headers: HeaderMap,
     Json(input): Json<CreateUserInput>,
 ) -> Result<(StatusCode, Json<Value>), AuthError> {
-    let (ctx, _) = require_admin_session(&state, &headers, Method::POST, true).await?;
+    let (_ctx, session_hash) = require_admin_session(&state, &headers, Method::POST, true).await?;
+    let session_hash = session_hash.ok_or(AuthError::Forbidden)?;
     let name = input.name.trim();
     if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
         return Err(AuthError::Invalid);
@@ -162,6 +187,7 @@ async fn create_user(
     let id = Uuid::new_v4().to_string();
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_session = recheck_admin_in_tx(&mut tx, &session_hash, Utc::now().timestamp()).await?;
     sqlx::query(
         "INSERT INTO users(id, name, email, email_verified, password_hash, role, allow_shell)
         VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -175,7 +201,12 @@ async fn create_user(
     .bind(allow_shell)
     .execute(&mut *tx)
     .await?;
-    audit(&mut tx, &ctx.actor, "users.create").await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", actor_session.user.id),
+        "users.create",
+    )
+    .await?;
     tx.commit().await?;
 
     Ok((
@@ -208,7 +239,8 @@ async fn update_user(
     Path(id): Path<String>,
     Json(input): Json<UpdateUserInput>,
 ) -> Result<Json<Value>, AuthError> {
-    let (ctx, _) = require_admin_session(&state, &headers, Method::PATCH, true).await?;
+    let (_ctx, session_hash) = require_admin_session(&state, &headers, Method::PATCH, true).await?;
+    let session_hash = session_hash.ok_or(AuthError::Forbidden)?;
     if let Some(ref name) = input.name {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
@@ -222,6 +254,7 @@ async fn update_user(
     }
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_session = recheck_admin_in_tx(&mut tx, &session_hash, Utc::now().timestamp()).await?;
     let current = sqlx::query_as::<_, UserSummary>(
         "SELECT id, name, email, email_verified, role, active, allow_shell,
             issuer IS NOT NULL AS sso_linked,
@@ -257,7 +290,12 @@ async fn update_user(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
-    audit(&mut tx, &ctx.actor, "users.update").await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", actor_session.user.id),
+        "users.update",
+    )
+    .await?;
     tx.commit().await?;
 
     Ok(Json(json!({
@@ -275,8 +313,11 @@ async fn disable_user(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AuthError> {
-    let (ctx, _) = require_admin_session(&state, &headers, Method::DELETE, true).await?;
+    let (_ctx, session_hash) =
+        require_admin_session(&state, &headers, Method::DELETE, true).await?;
+    let session_hash = session_hash.ok_or(AuthError::Forbidden)?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_session = recheck_admin_in_tx(&mut tx, &session_hash, Utc::now().timestamp()).await?;
     let res = sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -284,7 +325,12 @@ async fn disable_user(
     if res.rows_affected() != 1 {
         return Err(AuthError::NotFound);
     }
-    audit(&mut tx, &ctx.actor, "users.disable").await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", actor_session.user.id),
+        "users.disable",
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -303,8 +349,8 @@ async fn create_invite(
     headers: HeaderMap,
     Json(input): Json<CreateInviteInput>,
 ) -> Result<(StatusCode, Json<Value>), AuthError> {
-    let (ctx, _) = require_admin_session(&state, &headers, Method::POST, true).await?;
-    let creator_id = ctx.user_id.ok_or(AuthError::Forbidden)?;
+    let (_ctx, session_hash) = require_admin_session(&state, &headers, Method::POST, true).await?;
+    let session_hash = session_hash.ok_or(AuthError::Forbidden)?;
     let email = normalize_email(&input.email)?;
     let role = input.role.unwrap_or_else(|| "viewer".to_string());
     if !is_valid_role(&role) {
@@ -321,6 +367,8 @@ async fn create_invite(
     let invite_token = generate_nonce_b64();
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_session = recheck_admin_in_tx(&mut tx, &session_hash, now).await?;
+    let creator_id = actor_session.user.id;
     // Retire expired unconsumed invites for the same email so admins can re-invite cleanly.
     sqlx::query(
         "UPDATE user_invites SET revoked_at = unixepoch()
@@ -350,7 +398,7 @@ async fn create_invite(
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
-    audit(&mut tx, &ctx.actor, "users.invite").await?;
+    audit(&mut tx, &format!("user:{creator_id}"), "users.invite").await?;
     tx.commit().await?;
 
     Ok((
@@ -425,7 +473,8 @@ async fn create_api_key(
     headers: HeaderMap,
     Json(input): Json<CreateApiKeyInput>,
 ) -> Result<(StatusCode, Json<Value>), AuthError> {
-    let (ctx, _) = require_human_session(&state, &headers, Method::POST).await?;
+    let (ctx, session_hash) = require_human_session(&state, &headers, Method::POST).await?;
+    let session_hash = session_hash.ok_or(AuthError::Unauthorized)?;
     let user_id = ctx.user_id.ok_or(AuthError::Forbidden)?;
     let name = input.name.trim();
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
@@ -437,14 +486,8 @@ async fn create_api_key(
     let mut scopes = Vec::with_capacity(input.scopes.len());
     for raw in input.scopes {
         let s = raw.trim().to_ascii_lowercase();
-        if is_forbidden_api_scope(&s) {
+        if !is_allowed_api_scope_for_role(&s, &ctx.role) {
             return Err(AuthError::Forbidden);
-        }
-        if !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
-        {
-            return Err(AuthError::Invalid);
         }
         if !scopes.contains(&s) {
             scopes.push(s);
@@ -462,6 +505,13 @@ async fn create_api_key(
     let scopes_json = serde_json::to_string(&scopes).map_err(|_| AuthError::Unavailable)?;
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let session = live_session(&mut tx, &session_hash).await?;
+    if !scopes
+        .iter()
+        .all(|s| is_allowed_api_scope_for_role(s, &session.user.role))
+    {
+        return Err(AuthError::Forbidden);
+    }
     let inserted = sqlx::query(
         "INSERT INTO api_keys(id, user_id, credential_revision, name, prefix, key_hash, scopes_json, max_role, created_at, expires_at)
         SELECT ?, id, credential_revision, ?, ?, ?, ?, role, ?, ?
@@ -475,13 +525,18 @@ async fn create_api_key(
     .bind(now)
     .bind(expires_at)
     .bind(&user_id)
-    .bind(ctx.credential_revision)
+    .bind(session.user.credential_revision)
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() != 1 {
         return Err(AuthError::Unauthorized);
     }
-    audit(&mut tx, &ctx.actor, "api_keys.create").await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", session.user.id),
+        "api_keys.create",
+    )
+    .await?;
     tx.commit().await?;
 
     Ok((
@@ -491,7 +546,7 @@ async fn create_api_key(
             "name": name,
             "prefix": prefix,
             "scopes": scopes,
-            "max_role": ctx.role,
+            "max_role": session.user.role,
             "expires_at": expires_at,
             "key": raw_key
         })),
@@ -503,20 +558,26 @@ async fn revoke_api_key(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AuthError> {
-    let (ctx, _) = require_human_session(&state, &headers, Method::DELETE).await?;
-    let user_id = ctx.user_id.ok_or(AuthError::Forbidden)?;
+    let (_ctx, session_hash) = require_human_session(&state, &headers, Method::DELETE).await?;
+    let session_hash = session_hash.ok_or(AuthError::Unauthorized)?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let session = live_session(&mut tx, &session_hash).await?;
     let res = sqlx::query(
         "UPDATE api_keys SET revoked_at = unixepoch() WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
     )
     .bind(&id)
-    .bind(&user_id)
+    .bind(&session.user.id)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() != 1 {
         return Err(AuthError::NotFound);
     }
-    audit(&mut tx, &ctx.actor, "api_keys.revoke").await?;
+    audit(
+        &mut tx,
+        &format!("user:{}", session.user.id),
+        "api_keys.revoke",
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -4,6 +4,7 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -28,32 +29,37 @@ pub struct CryptoKey {
     keys: HashMap<String, Vec<u8>>,
 }
 
+fn validate_key_entry(key_id: &str, secret: &str) -> Result<(String, Vec<u8>), CryptoError> {
+    let trimmed_id = key_id.trim();
+    let trimmed_secret = secret.trim();
+    if trimmed_id.is_empty()
+        || !trimmed_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || trimmed_secret.len() < MIN_SECRET_LEN
+    {
+        return Err(CryptoError::Unconfigured);
+    }
+    Ok((trimmed_id.to_string(), trimmed_secret.as_bytes().to_vec()))
+}
+
 impl CryptoKey {
     pub fn from_secret(key_id: &str, secret: &str) -> Result<Self, CryptoError> {
-        let trimmed_id = key_id.trim();
-        let trimmed_secret = secret.trim();
-        if trimmed_id.is_empty()
-            || !trimmed_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            || trimmed_secret.len() < MIN_SECRET_LEN
-        {
-            return Err(CryptoError::Unconfigured);
-        }
+        let (id, bytes) = validate_key_entry(key_id, secret)?;
         let mut keys = HashMap::new();
-        keys.insert(trimmed_id.to_string(), trimmed_secret.as_bytes().to_vec());
+        keys.insert(id.clone(), bytes);
         Ok(Self {
-            active_id: trimmed_id.to_string(),
+            active_id: id,
             keys,
         })
     }
 
     pub fn with_retired_key(mut self, key_id: &str, secret: &str) -> Result<Self, CryptoError> {
-        if key_id.is_empty() || secret.trim().len() < MIN_SECRET_LEN {
+        let (id, bytes) = validate_key_entry(key_id, secret)?;
+        if id == self.active_id || self.keys.contains_key(&id) {
             return Err(CryptoError::Unconfigured);
         }
-        self.keys
-            .insert(key_id.to_string(), secret.trim().as_bytes().to_vec());
+        self.keys.insert(id, bytes);
         Ok(self)
     }
 
@@ -72,6 +78,50 @@ impl CryptoKey {
             .map_err(|_| CryptoError::Unconfigured)?;
         Ok(dek)
     }
+
+    fn derive_lookup_mac(
+        &self,
+        key_id: &str,
+        purpose: &str,
+        context: &str,
+        value: &[u8],
+    ) -> Result<String, CryptoError> {
+        let mac_key = self.derive_dek(key_id, "lookup", purpose)?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&mac_key)
+            .map_err(|_| CryptoError::Unconfigured)?;
+        mac.update(&(context.len() as u32).to_be_bytes());
+        mac.update(context.as_bytes());
+        mac.update(value);
+        Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+    }
+}
+
+pub fn lookup_mac(
+    key: &CryptoKey,
+    purpose: &str,
+    context: &str,
+    value: &[u8],
+) -> Result<String, CryptoError> {
+    if purpose.is_empty() || context.is_empty() {
+        return Err(CryptoError::Unconfigured);
+    }
+    key.derive_lookup_mac(&key.active_id, purpose, context, value)
+}
+
+pub fn lookup_mac_candidates(
+    key: &CryptoKey,
+    purpose: &str,
+    context: &str,
+    value: &[u8],
+) -> Result<Vec<String>, CryptoError> {
+    if purpose.is_empty() || context.is_empty() {
+        return Err(CryptoError::Unconfigured);
+    }
+    let mut out = Vec::with_capacity(key.keys.len());
+    for key_id in key.keys.keys() {
+        out.push(key.derive_lookup_mac(key_id, purpose, context, value)?);
+    }
+    Ok(out)
 }
 
 fn build_aad(key_id: &str, table: &str, row_id: &str, field: &str) -> Vec<u8> {

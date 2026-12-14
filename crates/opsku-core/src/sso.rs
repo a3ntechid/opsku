@@ -1,15 +1,15 @@
 use crate::{
     AppState,
     auth::{
-        AuthError, audit, challenge_cookie, cookie_named, issue_session, issue_totp_challenge,
-        live_session, normalize_email, require_step_up, security_headers, session_cookie,
-        session_token,
+        AuthError, audit, challenge_cookie, check_sso_start_rate_limit, client_ip, cookie_named,
+        issue_session, issue_totp_challenge, live_session, normalize_email, require_step_up,
+        revoke, security_headers, session_cookie, session_token,
     },
     crypto,
 };
 use axum::{
     Router,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -70,12 +70,8 @@ struct StartQuery {
     mode: Option<String>,
 }
 
-async fn start(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<StartQuery>,
-) -> Response {
-    match start_inner(&state, &headers, query).await {
+async fn start(State(state): State<AppState>, req: Request) -> Response {
+    match start_inner(&state, req).await {
         Ok(mut resp) => {
             add_sso_headers(&mut resp, None);
             resp
@@ -88,13 +84,13 @@ async fn start(
     }
 }
 
-async fn start_inner(
-    state: &AppState,
-    headers: &HeaderMap,
-    query: StartQuery,
-) -> Result<Response, AuthError> {
+async fn start_inner(state: &AppState, req: Request) -> Result<Response, AuthError> {
     let sso = state.sso.as_deref().ok_or(AuthError::NotFound)?;
     let key = state.crypto.as_deref().ok_or(AuthError::Unavailable)?;
+    let ip = client_ip(state, &req)?;
+    let Query(query) =
+        Query::<StartQuery>::try_from_uri(req.uri()).map_err(|_| AuthError::Invalid)?;
+    let headers = req.headers();
 
     if headers.contains_key(header::AUTHORIZATION) {
         return Err(AuthError::Unauthorized);
@@ -107,20 +103,31 @@ async fn start_inner(
     };
 
     let now = Utc::now().timestamp();
-    let (link_user_id, link_session_hash, link_credential_revision) = if mode == "link" {
-        let token = session_token(headers)?.ok_or(AuthError::Unauthorized)?;
-        let hash = sha256_hex(token.as_bytes());
-        let mut conn = state.db.acquire().await?;
-        let session = live_session(&mut conn, &hash).await?;
-        require_step_up(&session, now)?;
-        (
-            Some(session.user.id),
-            Some(hash),
-            Some(session.user.credential_revision),
+    let link_token = if mode == "link" {
+        Some(
+            session_token(headers)?
+                .ok_or(AuthError::Unauthorized)?
+                .to_string(),
         )
     } else {
-        (None, None, None)
+        None
     };
+    let (link_user_id, link_session_hash, link_credential_revision) =
+        if let Some(token) = link_token {
+            let hash = sha256_hex(token.as_bytes());
+            let mut conn = state.db.acquire().await?;
+            let session = live_session(&mut conn, &hash).await?;
+            require_step_up(&session, now)?;
+            (
+                Some(session.user.id),
+                Some(hash),
+                Some(session.user.credential_revision),
+            )
+        } else {
+            (None, None, None)
+        };
+
+    check_sso_start_rate_limit(&state.db, ip, now).await?;
 
     let row_id = Uuid::new_v4().to_string();
     let state_raw = generate_nonce_b64();
@@ -483,6 +490,19 @@ async fn callback_inner(
     }
 
     // Mode: login — resolve strictly by immutable (issuer, subject).
+    // If browser already holds a live opsku_session, revoke ONLY that session when the new session is issued.
+    let replace_session_hash = match session_token(headers)? {
+        Some(tok) => {
+            let h = sha256_hex(tok.as_bytes());
+            match live_session(&mut tx, &h).await {
+                Ok(_) => Some(h),
+                Err(AuthError::Unauthorized) => None,
+                Err(err) => return Err(err),
+            }
+        }
+        None => None,
+    };
+
     let existing: Option<(String, bool, i64, bool)> = sqlx::query_as(
         "SELECT id, active, credential_revision, totp_secret_enc IS NOT NULL
         FROM users WHERE issuer = ? AND subject = ?",
@@ -499,8 +519,15 @@ async fn callback_inner(
             return Err(AuthError::Unauthorized);
         }
         if totp_enabled {
-            let ch_raw =
-                issue_totp_challenge(&mut tx, &user_id, cred_rev, "sso_totp", None, None).await?;
+            let ch_raw = issue_totp_challenge(
+                &mut tx,
+                &user_id,
+                cred_rev,
+                "sso_totp",
+                replace_session_hash.as_deref(),
+                None,
+            )
+            .await?;
             audit(
                 &mut tx,
                 &format!("user:{user_id}"),
@@ -512,6 +539,9 @@ async fn callback_inner(
                 "/opsku/login?step=totp",
                 Some(challenge_cookie(state, &ch_raw)),
             ));
+        }
+        if let Some(old_hash) = replace_session_hash.as_deref() {
+            revoke(&mut tx, old_hash).await?;
         }
         let token = issue_session(&mut tx, &user_id, cred_rev, now + 43200, None).await?;
         audit(&mut tx, &format!("user:{user_id}"), "auth.sso.login").await?;
@@ -597,6 +627,9 @@ async fn callback_inner(
         }
     }
 
+    if let Some(old_hash) = replace_session_hash.as_deref() {
+        revoke(&mut tx, old_hash).await?;
+    }
     let token = issue_session(&mut tx, &user_id, 1, now + 43200, None).await?;
     audit(&mut tx, &format!("user:{user_id}"), action).await?;
     tx.commit().await?;
