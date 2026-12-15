@@ -28,15 +28,16 @@ const APPROVAL_TTL_SECS: i64 = 300; // 5m
 const DEFAULT_PAGE_LIMIT: i64 = 50;
 const MAX_PAGE_LIMIT: i64 = 200;
 
-pub(crate) struct PolicyError {
-    pub(crate) status: StatusCode,
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) retryable: bool,
+#[derive(Debug)]
+pub struct PolicyError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub retryable: bool,
 }
 
 impl PolicyError {
-    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -121,7 +122,7 @@ pub(crate) fn routes(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn apply_security_headers(req: Request, next: Next) -> Response {
+pub(crate) async fn apply_security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     security_headers(&mut res);
     res

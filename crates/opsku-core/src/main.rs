@@ -39,12 +39,14 @@ async fn main() {
     }
 
     let _ = opsku_core::fleet::mark_online_unconfirmed(&db).await;
+    let _ = opsku_core::jobs::reconcile_on_boot(&db, chrono::Utc::now().timestamp()).await;
 
     let state = AppState::new(db, cfg.admin_token.clone())
         .with_browser_config(cfg.public_origin.clone(), cfg.trusted_proxy_cidrs.clone())
         .with_security_config(&cfg.signing_key, cfg.sso.clone())
         .expect("failed to initialize security configuration");
     spawn_backup_scheduler(state.clone());
+    opsku_core::jobs::spawn_job_worker(state.clone());
     let app = build_router_with_config(state, &cfg);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await

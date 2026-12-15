@@ -739,6 +739,159 @@ pub fn verify_challenge(
         .map_err(|_| ProtocolError::SignatureMismatch)
 }
 
+pub const MAX_JOB_SUMMARY_CHARS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStartParams {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub idempotency_key: String,
+    pub method: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStartAck {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub accepted: bool,
+    #[serde(default)]
+    pub already_recorded: bool,
+    #[serde(default)]
+    pub current_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusParams {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobEventEntry {
+    pub seq: u64,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub kind: String,
+    pub summary: String,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusReply {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub state: String,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub replayed_events: Vec<JobEventEntry>,
+    #[serde(default)]
+    pub result: Option<RpcResponse>,
+    #[serde(default)]
+    pub terminal_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobProgressEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub seq: u64,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobResultEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub seq: u64,
+    pub status: String,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobAckEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub acked_seq: u64,
+}
+
+pub fn is_valid_job_step(step: &str) -> bool {
+    !step.is_empty()
+        && step.len() <= 32
+        && step
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Redacts credentials, bearer tokens, and URL userinfo from progress/result summaries.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_JOB_SUMMARY_CHARS));
+    for word in input.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_end_matches(char::is_whitespace);
+        let ws = &word[trimmed.len()..];
+        let lower = trimmed.to_ascii_lowercase();
+        let redacted = if lower.starts_with("opsku_usr_")
+            || lower.starts_with("opsku_enr_")
+            || lower.starts_with("adm_")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("github_pat_")
+        {
+            "[REDACTED]".to_string()
+        } else if let Some(scheme_pos) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_pos + 3..];
+            if let Some(at_pos) = after_scheme.find('@') {
+                let host_part = &after_scheme[at_pos + 1..];
+                format!("{}://***:***@{host_part}", &trimmed[..scheme_pos])
+            } else {
+                trimmed.to_string()
+            }
+        } else if let Some((k, _)) = trimmed.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("password")
+                || kl.contains("secret")
+                || kl.contains("token")
+                || kl.contains("api_key")
+                || kl.contains("access_key")
+                || kl.contains("authorization")
+            {
+                format!("{k}=[REDACTED]")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        out.push_str(&redacted);
+        out.push_str(ws);
+        if out.chars().count() >= MAX_JOB_SUMMARY_CHARS {
+            break;
+        }
+    }
+    let clean: String = out
+        .chars()
+        .take(MAX_JOB_SUMMARY_CHARS)
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    clean
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod fleet;
+pub mod jobs;
 pub mod policy;
 pub mod sso;
 pub mod web;
@@ -24,9 +25,9 @@ use ed25519_dalek::VerifyingKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, EnrollRequest, EnrollResponse, Envelope, ErrorCode,
-    FrameKind, LogsSubscribe, LogsUnsubscribe, MAX_FRAME_BYTES, MetricsTick, RpcRequest,
-    RpcResponse, TermClose, TermOpen, generate_nonce_b64, is_valid_safe_name, lint_compose_yaml,
-    sha256_hex, verify_challenge,
+    FrameKind, JobProgressEvent, JobResultEvent, LogsSubscribe, LogsUnsubscribe, MAX_FRAME_BYTES,
+    MetricsTick, RpcRequest, RpcResponse, TermClose, TermOpen, generate_nonce_b64,
+    is_valid_safe_name, lint_compose_yaml, sha256_hex, verify_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -50,6 +51,8 @@ pub struct AppState {
     pub db: SqlitePool,
     pub admin_token: String,
     pub hub: Arc<AgentHub>,
+    pub job_hub: Arc<jobs::JobHub>,
+    pub instance_id: String,
     public_origin: String,
     trusted_proxy_cidrs: Vec<ipnet::IpNet>,
     crypto: Option<Arc<crypto::CryptoKey>>,
@@ -62,6 +65,8 @@ impl AppState {
             db,
             admin_token,
             hub: Arc::new(AgentHub::default()),
+            job_hub: Arc::new(jobs::JobHub::default()),
+            instance_id: Uuid::new_v4().to_string(),
             public_origin: config::DEFAULT_ORIGIN.into(),
             trusted_proxy_cidrs: Vec::new(),
             crypto: None,
@@ -397,12 +402,17 @@ pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Ro
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
-        .nest("/api/v1", approvals::routes(state.clone()))
+        .nest(
+            "/api/v1",
+            approvals::routes(state.clone()).merge(jobs::routes(state.clone())),
+        )
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
         .nest(
             "/opsku/api/v1",
-            accounts::routes(state.clone()).merge(approvals::routes(state.clone())),
+            accounts::routes(state.clone())
+                .merge(approvals::routes(state.clone()))
+                .merge(jobs::routes(state.clone())),
         )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/api", any(api_not_found))
@@ -433,12 +443,17 @@ pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
-        .nest("/api/v1", approvals::routes(state.clone()))
+        .nest(
+            "/api/v1",
+            approvals::routes(state.clone()).merge(jobs::routes(state.clone())),
+        )
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
         .nest(
             "/opsku/api/v1",
-            accounts::routes(state.clone()).merge(approvals::routes(state.clone())),
+            accounts::routes(state.clone())
+                .merge(approvals::routes(state.clone()))
+                .merge(jobs::routes(state.clone())),
         )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/opsku", get(index_ui))
@@ -2224,6 +2239,20 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                                         .bind(&node_id_str)
                                         .execute(&state.db)
                                         .await;
+                                        let st_clone = state.clone();
+                                        tokio::spawn(async move {
+                                            jobs::reconcile_and_dispatch_at(&st_clone, now_unix).await;
+                                        });
+                                    }
+                                }
+                                "job.progress" => {
+                                    if let Ok(ev) = serde_json::from_value::<JobProgressEvent>(env.payload) {
+                                        jobs::handle_job_progress(&state, prove.node_id, ev, now_unix).await;
+                                    }
+                                }
+                                "job.result" => {
+                                    if let Ok(ev) = serde_json::from_value::<JobResultEvent>(env.payload) {
+                                        jobs::handle_job_result(&state, prove.node_id, ev, now_unix).await;
                                     }
                                 }
                                 "metrics.tick" => {
@@ -2273,13 +2302,15 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
         .unregister_if_current(prove.node_id, conn_gen)
         .await
     {
+        let now_dt = Utc::now();
         let _ = sqlx::query(
             "UPDATE nodes SET status = 'offline', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
         )
-        .bind(Utc::now().to_rfc3339())
+        .bind(now_dt.to_rfc3339())
         .bind(&node_id_str)
         .execute(&state.db)
         .await;
+        let _ = jobs::on_agent_disconnected(&state.db, prove.node_id, now_dt.timestamp()).await;
     }
 }
 

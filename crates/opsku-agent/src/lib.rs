@@ -1,3 +1,4 @@
+pub mod jobs;
 pub mod s3;
 pub mod streams;
 
@@ -9,9 +10,10 @@ use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRestoreParams, BackupRunParams,
     Capability, ComposeApplyParams, ComposeLintParams, DiskUsage, DockerActionParams,
     DockerLogsParams, EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind,
-    FwAllowTempParams, FwRevokeParams, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse,
-    SafePullParams, SelfUpdateParams, SvcActionParams, is_valid_image_ref, is_valid_safe_name,
-    is_valid_sha256_hex, lint_compose_yaml, render_nft_whitelist_rules, sha256_hex, sign_challenge,
+    FwAllowTempParams, FwRevokeParams, JobAckEvent, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest,
+    RpcResponse, SafePullParams, SelfUpdateParams, SvcActionParams, is_valid_image_ref,
+    is_valid_safe_name, is_valid_sha256_hex, lint_compose_yaml, render_nft_whitelist_rules,
+    sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,12 +102,14 @@ impl AgentConfig {
 #[derive(Clone)]
 pub struct AgentRuntime {
     pub deploy_lock: Arc<Semaphore>,
+    pub job_mgr: jobs::AgentJobManager,
 }
 
 impl Default for AgentRuntime {
     fn default() -> Self {
         Self {
             deploy_lock: Arc::new(Semaphore::new(1)),
+            job_mgr: jobs::AgentJobManager::default(),
         }
     }
 }
@@ -417,6 +421,16 @@ async fn handle_compose_apply(
             true,
         );
     };
+    execute_compose_apply_locked(cfg, req).await
+}
+
+pub(crate) async fn execute_compose_apply_locked(
+    cfg: &AgentConfig,
+    req: RpcRequest,
+) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Deploy) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
     let Ok(p) = serde_json::from_value::<ComposeApplyParams>(req.params) else {
         return RpcResponse::failure(
             ErrorCode::ValidationFailed,
@@ -1302,6 +1316,17 @@ pub async fn dispatch_rpc(
     method: &str,
     req: RpcRequest,
 ) -> RpcResponse {
+    if method == "docker.compose_apply" {
+        return handle_compose_apply(cfg, rt, req).await;
+    }
+    dispatch_rpc_prelocked(cfg, method, req).await
+}
+
+pub(crate) async fn dispatch_rpc_prelocked(
+    cfg: &AgentConfig,
+    method: &str,
+    req: RpcRequest,
+) -> RpcResponse {
     match method {
         "sys.snapshot" => {
             if let Err((code, e)) = cfg.ensure_capability(Capability::Observe) {
@@ -1527,7 +1552,7 @@ pub async fn dispatch_rpc(
                 Err(e) => e,
             }
         }
-        "docker.compose_apply" => handle_compose_apply(cfg, rt, req).await,
+        "docker.compose_apply" => execute_compose_apply_locked(cfg, req).await,
         "docker.compose_lint" => handle_compose_lint(cfg, req).await,
         "docker.safe_pull" => handle_safe_pull(cfg, req).await,
         "backup.run" => handle_backup_run(cfg, req).await,
@@ -1611,6 +1636,7 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
             "metrics_v2".to_string(),
             "net_bps".to_string(),
             "streams_v1".to_string(),
+            "jobs_v1".to_string(),
         ],
     };
     let hello_env = Envelope::new(
@@ -1625,6 +1651,7 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
     .map_err(|e| AgentError::Ws(e.to_string()))?;
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Envelope>(128);
+    rt.job_mgr.replay_unacked(cfg, &out_tx).await;
     let mut stream_mgr = streams::StreamManager::default();
     let mut net_tracker = NetRateTracker::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
@@ -1659,7 +1686,20 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
                             match in_env.kind {
                                 FrameKind::Req => {
                                     let resp = match serde_json::from_value::<RpcRequest>(in_env.payload) {
-                                        Ok(rpc_req) => dispatch_rpc(cfg, &rt, &in_env.msg_type, rpc_req).await,
+                                        Ok(rpc_req) => match in_env.msg_type.as_str() {
+                                            "job.start" => {
+                                                rt.job_mgr
+                                                    .handle_job_start(cfg, &rt, rpc_req, out_tx.clone())
+                                                    .await
+                                            }
+                                            "job.status" => {
+                                                rt.job_mgr.handle_job_status(cfg, rpc_req).await
+                                            }
+                                            _ => {
+                                                dispatch_rpc(cfg, &rt, &in_env.msg_type, rpc_req)
+                                                    .await
+                                            }
+                                        },
                                         Err(e) => RpcResponse::failure(
                                             ErrorCode::ValidationFailed,
                                             format!("invalid rpc request payload: {e}"),
@@ -1675,6 +1715,11 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
                                         serde_json::to_string(&reply_env).expect("serialize").into(),
                                     )).await {
                                         break Err(AgentError::Ws(e.to_string()));
+                                    }
+                                }
+                                FrameKind::Event if in_env.msg_type == "job.ack" => {
+                                    if let Ok(ack) = serde_json::from_value::<JobAckEvent>(in_env.payload) {
+                                        rt.job_mgr.handle_job_ack(cfg, ack).await;
                                     }
                                 }
                                 FrameKind::Stream => {
