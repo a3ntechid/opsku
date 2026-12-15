@@ -125,6 +125,10 @@ pub struct AgentHello {
     pub arch: String,
     pub capabilities: Vec<Capability>,
     pub detected_modules: Vec<String>,
+    #[serde(default)]
+    pub metrics_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +146,10 @@ pub struct MetricsTick {
     pub mem_total_mb: u64,
     pub disks: Vec<DiskUsage>,
     pub uptime_sec: u64,
+    #[serde(default)]
+    pub net_rx_bps: Option<u64>,
+    #[serde(default)]
+    pub net_tx_bps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

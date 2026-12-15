@@ -5,6 +5,8 @@
 	import { goto } from '$app/navigation';
 	import {
 		LayoutDashboard,
+		Server,
+		FileCheck2,
 		ClipboardCheck,
 		Settings,
 		UserCheck,
@@ -29,11 +31,14 @@
 	let isAdmin = $derived(data.user?.role === 'admin');
 
 	let navItems = $derived([
-		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true },
-		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true },
-		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin },
-		{ href: '/opsku/akun', label: 'Akun', icon: UserCheck, show: true }
+		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true, bottom: true },
+		{ href: '/opsku/servers', label: 'Servers', icon: Server, show: true, bottom: true },
+		{ href: '/opsku/lint', label: 'Linter', icon: FileCheck2, show: true, bottom: true },
+		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true, bottom: true },
+		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin, bottom: false },
+		{ href: '/opsku/akun', label: 'Akun', icon: UserCheck, show: true, bottom: true }
 	].filter((item) => item.show));
+	let bottomNavItems = $derived(navItems.filter((item) => item.bottom));
 
 	$effect(() => {
 		setCsrfToken(data.csrf ?? null);
@@ -224,19 +229,19 @@
 		<!-- Mobile Bottom Navigation -->
 		<nav
 			aria-label="Navigasi bawah"
-			class="clay-bottom-nav fixed inset-x-0 bottom-0 z-30 flex items-center justify-around px-2 pt-2 lg:hidden"
+			class="clay-bottom-nav fixed inset-x-0 bottom-0 z-30 flex items-center justify-around gap-1 px-2 pt-2 lg:hidden"
 		>
-			{#each navItems as item (item.href)}
+			{#each bottomNavItems as item (item.href)}
 				{@const active = pathname === item.href || pathname.startsWith(`${item.href}/`)}
 				{@const Icon = item.icon}
 				<a
 					href={item.href}
-					class="flex min-h-[44px] min-w-[68px] flex-col items-center justify-center gap-0.5 rounded-2xl px-2.5 py-1 text-xs font-semibold {active
+					class="flex min-h-[44px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-semibold {active
 						? 'bg-elevated text-primary ring-2 ring-primary'
 						: 'text-muted-foreground'}"
 				>
 					<Icon size={18} />
-					<span>{item.label}</span>
+					<span class="truncate">{item.label}</span>
 				</a>
 			{/each}
 		</nav>

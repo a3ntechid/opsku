@@ -38,6 +38,8 @@ async fn main() {
         return;
     }
 
+    let _ = opsku_core::fleet::mark_online_unconfirmed(&db).await;
+
     let state = AppState::new(db, cfg.admin_token.clone())
         .with_browser_config(cfg.public_origin.clone(), cfg.trusted_proxy_cidrs.clone())
         .with_security_config(&cfg.signing_key, cfg.sso.clone())

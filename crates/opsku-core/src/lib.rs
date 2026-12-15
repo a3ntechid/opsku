@@ -3,6 +3,7 @@ pub mod approvals;
 pub mod auth;
 pub mod config;
 pub mod crypto;
+pub mod fleet;
 pub mod policy;
 pub mod sso;
 pub mod web;
@@ -33,9 +34,15 @@ use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use subtle::ConstantTimeEq;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -79,20 +86,103 @@ impl AppState {
     }
 }
 
+struct AgentConn {
+    conn_gen: u64,
+    tx: mpsc::Sender<Envelope>,
+    close_tx: watch::Sender<bool>,
+}
+
+struct StreamEntry {
+    node_id: Option<Uuid>,
+    tx: mpsc::Sender<Envelope>,
+    close_tx: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 pub struct AgentHub {
-    agents: RwLock<HashMap<Uuid, mpsc::Sender<Envelope>>>,
+    next_gen: AtomicU64,
+    agents: RwLock<HashMap<Uuid, AgentConn>>,
     pending: RwLock<HashMap<Uuid, oneshot::Sender<RpcResponse>>>,
-    streams: RwLock<HashMap<Uuid, mpsc::Sender<Envelope>>>,
+    streams: RwLock<HashMap<Uuid, StreamEntry>>,
 }
 
 impl AgentHub {
-    pub async fn register(&self, node_id: Uuid, tx: mpsc::Sender<Envelope>) {
-        self.agents.write().await.insert(node_id, tx);
+    pub async fn register(&self, node_id: Uuid, tx: mpsc::Sender<Envelope>) -> u64 {
+        let (conn_gen, _rx) = self.register_socket(node_id, tx).await;
+        conn_gen
+    }
+
+    pub async fn register_socket(
+        &self,
+        node_id: Uuid,
+        tx: mpsc::Sender<Envelope>,
+    ) -> (u64, watch::Receiver<bool>) {
+        let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (close_tx, close_rx) = watch::channel(false);
+        let prev = self.agents.write().await.insert(
+            node_id,
+            AgentConn {
+                conn_gen,
+                tx,
+                close_tx,
+            },
+        );
+        if let Some(old) = prev {
+            let _ = old.close_tx.send(true);
+        }
+        (conn_gen, close_rx)
     }
 
     pub async fn unregister(&self, node_id: Uuid) {
-        self.agents.write().await.remove(&node_id);
+        if let Some(old) = self.agents.write().await.remove(&node_id) {
+            let _ = old.close_tx.send(true);
+        }
+    }
+
+    pub async fn unregister_if_current(&self, node_id: Uuid, conn_gen: u64) -> bool {
+        let mut guard = self.agents.write().await;
+        if guard.get(&node_id).is_some_and(|c| c.conn_gen == conn_gen) {
+            if let Some(old) = guard.remove(&node_id) {
+                let _ = old.close_tx.send(true);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn is_current_gen(&self, node_id: Uuid, conn_gen: u64) -> bool {
+        self.agents
+            .read()
+            .await
+            .get(&node_id)
+            .is_some_and(|c| c.conn_gen == conn_gen)
+    }
+
+    pub async fn is_connected(&self, node_id: Uuid) -> bool {
+        self.agents.read().await.contains_key(&node_id)
+    }
+
+    pub async fn disconnect_node(&self, node_id: Uuid) {
+        if let Some(old) = self.agents.write().await.remove(&node_id) {
+            let _ = old.close_tx.send(true);
+        }
+        let mut streams = self.streams.write().await;
+        let to_close: Vec<Uuid> = streams
+            .iter()
+            .filter_map(|(ch_id, entry)| {
+                if entry.node_id == Some(node_id) {
+                    Some(*ch_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for ch_id in to_close {
+            if let Some(entry) = streams.remove(&ch_id) {
+                let _ = entry.close_tx.send(true);
+            }
+        }
     }
 
     pub async fn resolve_rpc(&self, req_id: Uuid, resp: RpcResponse) {
@@ -107,23 +197,51 @@ impl AgentHub {
             .read()
             .await
             .get(&node_id)
-            .cloned()
+            .map(|c| c.tx.clone())
             .ok_or("agent offline")?;
         sender.send(env).await.map_err(|_| "agent channel closed")
     }
 
     pub async fn register_stream(&self, channel_id: Uuid, tx: mpsc::Sender<Envelope>) {
-        self.streams.write().await.insert(channel_id, tx);
+        let (close_tx, _) = watch::channel(false);
+        self.streams.write().await.insert(
+            channel_id,
+            StreamEntry {
+                node_id: None,
+                tx,
+                close_tx,
+            },
+        );
+    }
+
+    pub async fn register_node_stream(
+        &self,
+        node_id: Uuid,
+        channel_id: Uuid,
+        tx: mpsc::Sender<Envelope>,
+    ) -> watch::Receiver<bool> {
+        let (close_tx, close_rx) = watch::channel(false);
+        self.streams.write().await.insert(
+            channel_id,
+            StreamEntry {
+                node_id: Some(node_id),
+                tx,
+                close_tx,
+            },
+        );
+        close_rx
     }
 
     pub async fn unregister_stream(&self, channel_id: Uuid) {
-        self.streams.write().await.remove(&channel_id);
+        if let Some(entry) = self.streams.write().await.remove(&channel_id) {
+            let _ = entry.close_tx.send(true);
+        }
     }
 
     pub async fn forward_stream_from_agent(&self, env: Envelope) {
         if let Some(ch_str) = env.payload.get("channel_id").and_then(|v| v.as_str())
             && let Ok(ch_id) = Uuid::parse_str(ch_str)
-            && let Some(tx) = self.streams.read().await.get(&ch_id).cloned()
+            && let Some(tx) = self.streams.read().await.get(&ch_id).map(|e| e.tx.clone())
         {
             let _ = tx.send(env).await;
         }
@@ -140,7 +258,7 @@ impl AgentHub {
             .read()
             .await
             .get(&node_id)
-            .cloned()
+            .map(|c| c.tx.clone())
             .ok_or_else(|| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -243,6 +361,11 @@ fn core_api_routes(state: AppState) -> Router {
         .route("/api/v1/agent/enroll", post(enroll_agent))
         .route("/api/v1/agent/ws", get(agent_ws))
         .route("/api/v1/nodes", get(list_nodes).post(create_node))
+        .route(
+            "/api/v1/nodes/{id}",
+            axum::routing::delete(fleet::revoke_node),
+        )
+        .route("/api/v1/nodes/{id}/metrics", get(fleet::get_node_metrics))
         .route("/api/v1/nodes/{id}/rpc", post(dispatch_node_rpc))
         .route("/api/v1/nodes/{id}/terminal", get(node_terminal_ws))
         .route("/api/v1/nodes/{id}/logs/ws", get(node_logs_ws))
@@ -646,7 +769,7 @@ async fn list_nodes(
     }
 
     let rows = match sqlx::query(
-        "SELECT id, name, env, capabilities_json, detected_modules_json, agent_version, status, last_seen_at, last_metrics_json FROM nodes ORDER BY created_at DESC",
+        "SELECT id, name, env, capabilities_json, detected_modules_json, features_json, metrics_interval_secs, revoked_at, agent_version, status, last_seen_at, last_metrics_json FROM nodes ORDER BY created_at DESC",
     )
     .fetch_all(&state.db)
     .await
@@ -666,29 +789,49 @@ async fn list_nodes(
         }
     };
 
-    let items: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|r| {
-            let caps: serde_json::Value =
-                serde_json::from_str(r.get("capabilities_json")).unwrap_or(json!([]));
-            let mods: serde_json::Value =
-                serde_json::from_str(r.get("detected_modules_json")).unwrap_or(json!([]));
-            let metrics: Option<serde_json::Value> = r
-                .get::<Option<String>, _>("last_metrics_json")
-                .and_then(|s| serde_json::from_str(&s).ok());
-            json!({
-                "id": r.get::<String, _>("id"),
-                "name": r.get::<String, _>("name"),
-                "env": r.get::<String, _>("env"),
-                "capabilities": caps,
-                "detected_modules": mods,
-                "agent_version": r.get::<Option<String>, _>("agent_version"),
-                "status": r.get::<String, _>("status"),
-                "last_seen_at": r.get::<Option<String>, _>("last_seen_at"),
-                "last_metrics": metrics,
-            })
-        })
-        .collect();
+    let now_unix = Utc::now().timestamp();
+    let mut items: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id_str: String = r.get("id");
+        let caps: serde_json::Value =
+            serde_json::from_str(r.get("capabilities_json")).unwrap_or(json!([]));
+        let mods: serde_json::Value =
+            serde_json::from_str(r.get("detected_modules_json")).unwrap_or(json!([]));
+        let features: serde_json::Value =
+            serde_json::from_str(r.get("features_json")).unwrap_or(json!([]));
+        let metrics: Option<serde_json::Value> = r
+            .get::<Option<String>, _>("last_metrics_json")
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let last_seen_at: Option<String> = r.get("last_seen_at");
+        let interval_secs: Option<i64> = r.get("metrics_interval_secs");
+        let revoked_at: Option<i64> = r.get("revoked_at");
+        let connected = match Uuid::parse_str(&id_str) {
+            Ok(u) => state.hub.is_connected(u).await,
+            Err(_) => false,
+        };
+        let metrics_stale = fleet::compute_metrics_stale(
+            now_unix,
+            fleet::parse_rfc3339_unix(last_seen_at.as_deref()),
+            interval_secs,
+            connected,
+        );
+        items.push(json!({
+            "id": id_str,
+            "name": r.get::<String, _>("name"),
+            "env": r.get::<String, _>("env"),
+            "capabilities": caps,
+            "detected_modules": mods,
+            "features": features,
+            "metrics_interval_secs": interval_secs,
+            "metrics_stale": metrics_stale,
+            "connected": connected,
+            "revoked_at": revoked_at,
+            "agent_version": r.get::<Option<String>, _>("agent_version"),
+            "status": r.get::<String, _>("status"),
+            "last_seen_at": last_seen_at,
+            "last_metrics": metrics,
+        }));
+    }
 
     (
         StatusCode::OK,
@@ -792,6 +935,26 @@ async fn dispatch_node_rpc(
         Ok(v) => v,
         Err(e) => return auth_error_response(e),
     };
+    let is_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM nodes WHERE id = ?")
+            .bind(&node_id_str)
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+    if is_revoked {
+        return json_with_sec_headers(
+            StatusCode::CONFLICT,
+            json!({
+                "error": {
+                    "code": "NODE_REVOKED",
+                    "message": "node has been revoked",
+                    "retryable": false
+                }
+            }),
+        );
+    }
 
     let action = policy::Action::DispatchRpc {
         method: body.method.clone(),
@@ -1032,6 +1195,17 @@ async fn node_terminal_ws(
         Ok(v) => v,
         Err(e) => return auth_error_response(e),
     };
+    let term_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM nodes WHERE id = ?")
+            .bind(node_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+    if term_revoked {
+        return auth_error_response(auth::AuthError::Conflict);
+    }
     let decision = match policy::authorize(&ctx, &target, &policy::Action::OpenTerminal) {
         Ok(d) => d,
         Err(e) => return auth_error_response(e),
@@ -1147,9 +1321,9 @@ async fn handle_terminal_bridge(
     let channel_id = Uuid::new_v4();
     let (mut client_tx, mut client_rx) = socket.split();
     let (agent_to_client_tx, mut agent_to_client_rx) = mpsc::channel::<Envelope>(128);
-    state
+    let mut close_rx = state
         .hub
-        .register_stream(channel_id, agent_to_client_tx)
+        .register_node_stream(node_id, channel_id, agent_to_client_tx)
         .await;
 
     let open_env = Envelope::new(
@@ -1198,6 +1372,9 @@ async fn handle_terminal_bridge(
     recheck.tick().await;
     loop {
         tokio::select! {
+            _ = close_rx.changed() => {
+                break;
+            }
             _ = recheck.tick() => {
                 let Ok(mut conn) = state.db.acquire().await else { break };
                 let ok = matches!(
@@ -1333,10 +1510,22 @@ async fn node_logs_ws(
         let Ok(mut conn) = state.db.acquire().await else {
             return auth_error_response(auth::AuthError::Unavailable);
         };
-        match approvals::load_node_target(&mut conn, node_id).await {
+        let t = match approvals::load_node_target(&mut conn, node_id).await {
             Ok((_, t)) => t,
             Err(e) => return auth_error_response(e),
+        };
+        let is_revoked: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM nodes WHERE id = ?")
+                .bind(node_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+        if is_revoked {
+            return auth_error_response(auth::AuthError::Conflict);
         }
+        t
     };
     if let Err(e) = policy::authorize(&ctx, &target, &policy::Action::ReadLogs) {
         return auth_error_response(e);
@@ -1381,9 +1570,9 @@ async fn handle_logs_bridge_with_interval(
     let channel_id = Uuid::new_v4();
     let (mut client_tx, mut client_rx) = socket.split();
     let (agent_to_client_tx, mut agent_to_client_rx) = mpsc::channel::<Envelope>(128);
-    state
+    let mut close_rx = state
         .hub
-        .register_stream(channel_id, agent_to_client_tx)
+        .register_node_stream(node_id, channel_id, agent_to_client_tx)
         .await;
 
     let sub_env = Envelope::new(
@@ -1415,6 +1604,9 @@ async fn handle_logs_bridge_with_interval(
     recheck.tick().await;
     loop {
         tokio::select! {
+            _ = close_rx.changed() => {
+                break;
+            }
             _ = recheck.tick(), if session_guard.is_some() => {
                 let (sess_hash, expected_role) = session_guard.as_ref().expect("guard");
                 let Ok(mut conn) = state.db.acquire().await else { break };
@@ -1814,17 +2006,16 @@ async fn enroll_agent(
         );
     }
 
-    if sqlx::query(
-        "UPDATE nodes SET public_key_ed25519 = ?, agent_version = ?, status = 'enrolled', last_seen_at = ? WHERE id = ?",
+    let enrolled_rows = sqlx::query(
+        "UPDATE nodes SET public_key_ed25519 = ?, agent_version = ?, status = 'enrolled', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
     )
     .bind(&req.public_key_b64)
     .bind(&req.agent_version)
     .bind(&now_str)
     .bind(&node_id_str)
     .execute(&mut *tx)
-    .await
-    .is_err()
-    {
+    .await;
+    if !matches!(enrolled_rows, Ok(r) if r.rows_affected() == 1) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "failed to update node" })),
@@ -1902,7 +2093,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
     let node_id_str = prove.node_id.to_string();
     let pk_b64: String = match sqlx::query_scalar(
-        "SELECT public_key_ed25519 FROM nodes WHERE id = ? AND public_key_ed25519 IS NOT NULL",
+        "SELECT public_key_ed25519 FROM nodes WHERE id = ? AND public_key_ed25519 IS NOT NULL AND revoked_at IS NULL",
     )
     .bind(&node_id_str)
     .fetch_optional(&state.db)
@@ -1925,11 +2116,17 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
-    let _ = sqlx::query("UPDATE nodes SET status = 'online', last_seen_at = ? WHERE id = ?")
-        .bind(Utc::now().to_rfc3339())
-        .bind(&node_id_str)
-        .execute(&state.db)
-        .await;
+    // Atomic guard against concurrent revoke during challenge verification.
+    let marked = sqlx::query(
+        "UPDATE nodes SET status = 'online', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(&node_id_str)
+    .execute(&state.db)
+    .await;
+    if !matches!(marked, Ok(r) if r.rows_affected() == 1) {
+        return;
+    }
 
     let ok_env = Envelope::new(FrameKind::Res, "auth.ok", json!({ "ok": true }));
     if ws_tx
@@ -1943,72 +2140,147 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(64);
-    state.hub.register(prove.node_id, out_tx).await;
+    let (conn_gen, mut close_rx) = state.hub.register_socket(prove.node_id, out_tx).await;
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
 
     let writer = tokio::spawn(async move {
-        while let Some(env) = out_rx.recv().await {
-            let txt = serde_json::to_string(&env).expect("serialize outbound");
-            if ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                Some(env) = out_rx.recv() => {
+                    let txt = serde_json::to_string(&env).expect("serialize outbound");
+                    if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(ctrl) = ctrl_rx.recv() => {
+                    let is_close = matches!(ctrl, Message::Close(_));
+                    if ws_tx.send(ctrl).await.is_err() || is_close {
+                        break;
+                    }
+                }
+                else => break,
             }
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        let Message::Text(txt) = msg else { continue };
-        let Ok(env) = serde_json::from_str::<Envelope>(&txt) else {
-            continue;
-        };
-        let now = Utc::now().to_rfc3339();
-        match env.kind {
-            FrameKind::Event => match env.msg_type.as_str() {
-                "agent.hello" => {
-                    if let Ok(hello) = serde_json::from_value::<AgentHello>(env.payload) {
-                        let _ = sqlx::query(
-                            "UPDATE nodes SET agent_version = ?, capabilities_json = ?, detected_modules_json = ?, last_seen_at = ? WHERE id = ?",
-                        )
-                        .bind(&hello.agent_version)
-                        .bind(serde_json::to_string(&hello.capabilities).unwrap_or_default())
-                        .bind(serde_json::to_string(&hello.detected_modules).unwrap_or_default())
-                        .bind(&now)
-                        .bind(&node_id_str)
-                        .execute(&state.db)
-                        .await;
-                    }
+    // WS ping/pong independent of agent metrics_interval_secs (§4.3).
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
+    ping_interval.tick().await;
+    let mut last_pong = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = close_rx.changed() => {
+                let _ = ctrl_tx.send(Message::Close(None)).await;
+                break;
+            }
+            _ = ping_interval.tick() => {
+                if last_pong.elapsed() > std::time::Duration::from_secs(75) {
+                    let _ = ctrl_tx.send(Message::Close(None)).await;
+                    break;
                 }
-                "metrics.tick" => {
-                    if let Ok(tick) = serde_json::from_value::<MetricsTick>(env.payload) {
-                        let _ = sqlx::query(
-                            "UPDATE nodes SET last_metrics_json = ?, last_seen_at = ? WHERE id = ?",
-                        )
-                        .bind(serde_json::to_string(&tick).unwrap_or_default())
-                        .bind(&now)
-                        .bind(&node_id_str)
-                        .execute(&state.db)
-                        .await;
-                    }
-                }
-                _ => {}
-            },
-            FrameKind::Res => {
-                if let Ok(resp) = serde_json::from_value::<RpcResponse>(env.payload) {
-                    state.hub.resolve_rpc(env.id, resp).await;
+                if ctrl_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
-            FrameKind::Stream => {
-                state.hub.forward_stream_from_agent(env).await;
+            next = ws_rx.next() => {
+                let Some(Ok(msg)) = next else { break };
+                match msg {
+                    Message::Pong(_) => {
+                        last_pong = tokio::time::Instant::now();
+                    }
+                    Message::Ping(payload) => {
+                        last_pong = tokio::time::Instant::now();
+                        let _ = ctrl_tx.send(Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => break,
+                    Message::Text(txt) => {
+                        let Ok(env) = serde_json::from_str::<Envelope>(&txt) else {
+                            continue;
+                        };
+                        if !state.hub.is_current_gen(prove.node_id, conn_gen).await {
+                            break;
+                        }
+                        let now_dt = Utc::now();
+                        let now = now_dt.to_rfc3339();
+                        let now_unix = now_dt.timestamp();
+                        match env.kind {
+                            FrameKind::Event => match env.msg_type.as_str() {
+                                "agent.hello" => {
+                                    if let Ok(hello) = serde_json::from_value::<AgentHello>(env.payload) {
+                                        let interval_i64 = hello
+                                            .metrics_interval_secs
+                                            .and_then(|v| i64::try_from(v).ok())
+                                            .filter(|v| *v > 0);
+                                        let _ = sqlx::query(
+                                            "UPDATE nodes SET agent_version = ?, capabilities_json = ?, detected_modules_json = ?, features_json = ?, metrics_interval_secs = ?, status = 'online', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+                                        )
+                                        .bind(&hello.agent_version)
+                                        .bind(serde_json::to_string(&hello.capabilities).unwrap_or_default())
+                                        .bind(serde_json::to_string(&hello.detected_modules).unwrap_or_default())
+                                        .bind(serde_json::to_string(&hello.features).unwrap_or_default())
+                                        .bind(interval_i64)
+                                        .bind(&now)
+                                        .bind(&node_id_str)
+                                        .execute(&state.db)
+                                        .await;
+                                    }
+                                }
+                                "metrics.tick" => {
+                                    if let Ok(tick) = serde_json::from_value::<MetricsTick>(env.payload) {
+                                        let upd = sqlx::query(
+                                            "UPDATE nodes SET last_metrics_json = ?, status = 'online', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+                                        )
+                                        .bind(serde_json::to_string(&tick).unwrap_or_default())
+                                        .bind(&now)
+                                        .bind(&node_id_str)
+                                        .execute(&state.db)
+                                        .await;
+                                        if matches!(upd, Ok(r) if r.rows_affected() == 1) {
+                                            let _ = fleet::record_metrics_sample(
+                                                &state.db,
+                                                &node_id_str,
+                                                &tick,
+                                                now_unix,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            FrameKind::Res => {
+                                if let Ok(resp) = serde_json::from_value::<RpcResponse>(env.payload) {
+                                    state.hub.resolve_rpc(env.id, resp).await;
+                                }
+                            }
+                            FrameKind::Stream => {
+                                state.hub.forward_stream_from_agent(env).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
     }
 
-    writer.abort();
-    state.hub.unregister(prove.node_id).await;
-    let _ = sqlx::query("UPDATE nodes SET status = 'offline', last_seen_at = ? WHERE id = ?")
+    drop(ctrl_tx);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), writer).await;
+    if state
+        .hub
+        .unregister_if_current(prove.node_id, conn_gen)
+        .await
+    {
+        let _ = sqlx::query(
+            "UPDATE nodes SET status = 'offline', last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
         .bind(Utc::now().to_rfc3339())
         .bind(&node_id_str)
         .execute(&state.db)
         .await;
+    }
 }
 
 #[cfg(test)]

@@ -600,6 +600,12 @@ async fn create_action_request(
             node_name.clone(),
             json!({}),
         ),
+        "node.revoke" => (
+            Action::RevokeNode,
+            "node.revoke".to_string(),
+            node_name.clone(),
+            json!({}),
+        ),
         "backup.schedule" => {
             let Some(name) = input
                 .params

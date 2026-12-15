@@ -18,7 +18,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, Networks, System};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -313,6 +313,51 @@ pub fn collect_metrics() -> MetricsTick {
         mem_total_mb: sys.total_memory() / (1024 * 1024),
         disks,
         uptime_sec: System::uptime(),
+        net_rx_bps: None,
+        net_tx_bps: None,
+    }
+}
+
+struct NetRateTracker {
+    networks: Networks,
+    prev: Option<(std::time::Instant, u64, u64)>,
+}
+
+impl NetRateTracker {
+    fn new() -> Self {
+        Self {
+            networks: Networks::new_with_refreshed_list(),
+            prev: None,
+        }
+    }
+
+    fn sample(&mut self) -> (Option<u64>, Option<u64>) {
+        self.networks.refresh(true);
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        for (name, data) in self.networks.iter() {
+            if name == "lo" || name == "lo0" {
+                continue;
+            }
+            total_rx = total_rx.saturating_add(data.total_received());
+            total_tx = total_tx.saturating_add(data.total_transmitted());
+        }
+        let now = std::time::Instant::now();
+        let out = match self.prev {
+            Some((prev_t, prev_rx, prev_tx)) => {
+                let elapsed = now.duration_since(prev_t).as_secs_f64();
+                if elapsed >= 0.1 && total_rx >= prev_rx && total_tx >= prev_tx {
+                    let rx_bps = ((total_rx - prev_rx) as f64 / elapsed).round() as u64;
+                    let tx_bps = ((total_tx - prev_tx) as f64 / elapsed).round() as u64;
+                    (Some(rx_bps), Some(tx_bps))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        self.prev = Some((now, total_rx, total_tx));
+        out
     }
 }
 
@@ -1561,6 +1606,12 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
         arch: std::env::consts::ARCH.to_string(),
         capabilities: cfg.capabilities.clone(),
         detected_modules: detect_modules(),
+        metrics_interval_secs: Some(cfg.metrics_interval_secs.max(1)),
+        features: vec![
+            "metrics_v2".to_string(),
+            "net_bps".to_string(),
+            "streams_v1".to_string(),
+        ],
     };
     let hello_env = Envelope::new(
         FrameKind::Event,
@@ -1575,16 +1626,21 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Envelope>(128);
     let mut stream_mgr = streams::StreamManager::default();
+    let mut net_tracker = NetRateTracker::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
         cfg.metrics_interval_secs.max(1),
     ));
     let session_res: Result<(), AgentError> = loop {
         tokio::select! {
             _ = ticker.tick() => {
+                let mut tick = collect_metrics();
+                let (rx_bps, tx_bps) = net_tracker.sample();
+                tick.net_rx_bps = rx_bps;
+                tick.net_tx_bps = tx_bps;
                 let tick_env = Envelope::new(
                     FrameKind::Event,
                     "metrics.tick",
-                    serde_json::to_value(collect_metrics()).expect("serialize"),
+                    serde_json::to_value(tick).expect("serialize"),
                 );
                 if let Err(e) = ws.send(Message::Text(serde_json::to_string(&tick_env).expect("serialize").into())).await {
                     break Err(AgentError::Ws(e.to_string()));

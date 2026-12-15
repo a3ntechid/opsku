@@ -1,8 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { Server, RefreshCw, Activity, ShieldAlert } from '@lucide/svelte';
-	import { api, ApiError, type DiskUsage, type NodeSummary } from '$lib/api';
+	import { Server, RefreshCw, Activity, ShieldAlert, AlertTriangle, ArrowRight } from '@lucide/svelte';
+	import { api, ApiError, type NodeSummary } from '$lib/api';
+	import {
+		formatBps,
+		formatDisk,
+		formatPct,
+		formatRam,
+		formatSeen,
+		nodeStatusMeta
+	} from '$lib/format';
 
 	let nodes = $state<NodeSummary[]>([]);
 	let loading = $state(true);
@@ -11,9 +19,10 @@
 	let lastUpdated = $state<string | null>(null);
 	let inflight = false;
 
-	let onlineCount = $derived(nodes.filter((n) => n.status === 'online').length);
-	let offlineCount = $derived(nodes.filter((n) => n.status !== 'online').length);
-	let prodCount = $derived(nodes.filter((n) => n.env === 'prod').length);
+	let onlineCount = $derived(nodes.filter((n) => n.status === 'online' && !n.revoked_at).length);
+	let offlineCount = $derived(nodes.filter((n) => n.status !== 'online' || Boolean(n.revoked_at)).length);
+	let staleCount = $derived(nodes.filter((n) => Boolean(n.metrics_stale) && !n.revoked_at).length);
+	let prodCount = $derived(nodes.filter((n) => n.env === 'prod' && !n.revoked_at).length);
 
 	async function loadNodes(manual = false) {
 		if (inflight) return;
@@ -41,49 +50,6 @@
 		}
 	}
 
-	function formatPct(val: number | null | undefined): string {
-		return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}%` : '—';
-	}
-
-	function formatRam(used: number | null | undefined, total: number | null | undefined): string {
-		if (
-			typeof used !== 'number' ||
-			!Number.isFinite(used) ||
-			typeof total !== 'number' ||
-			!Number.isFinite(total) ||
-			total <= 0
-		) {
-			return '—';
-		}
-		return `${Math.round(used)} / ${Math.round(total)} MB`;
-	}
-
-	function formatDisk(disks: DiskUsage[] | null | undefined): string {
-		if (!Array.isArray(disks) || disks.length === 0) return '—';
-		const valid = disks.filter(
-			(d) =>
-				typeof d?.used_gb === 'number' &&
-				Number.isFinite(d.used_gb) &&
-				typeof d?.total_gb === 'number' &&
-				Number.isFinite(d.total_gb) &&
-				d.total_gb > 0
-		);
-		if (valid.length === 0) return '—';
-		const rootDisk = valid.find((d) => d.mount === '/');
-		const target =
-			rootDisk ??
-			valid.reduce((best, cur) =>
-				cur.used_gb / cur.total_gb > best.used_gb / best.total_gb ? cur : best
-			);
-		return `${((target.used_gb / target.total_gb) * 100).toFixed(1)}%`;
-	}
-
-	function formatSeen(raw: string | null): string {
-		if (!raw) return 'Belum pernah terhubung';
-		const d = new Date(raw);
-		return Number.isNaN(d.getTime()) ? raw : d.toLocaleString('id-ID');
-	}
-
 	onMount(() => {
 		loadNodes();
 		const timer = setInterval(() => {
@@ -107,21 +73,41 @@
 				Data langsung dari server Core tanpa data contoh.{#if lastUpdated} · Diperbarui <span class="font-mono tabular-nums">{lastUpdated}</span>{/if}
 			</p>
 		</div>
-		<button
-			type="button"
-			class="clay-button-secondary"
-			onclick={() => loadNodes(true)}
-			disabled={refreshing}
-		>
-			<RefreshCw size={16} />
-			<span>{refreshing ? 'Memuat...' : 'Segarkan'}</span>
-		</button>
+		<div class="flex flex-wrap items-center gap-2">
+			<a href="/opsku/servers" class="clay-button-secondary">
+				<Server size={16} />
+				<span>Kelola Server</span>
+			</a>
+			<button
+				type="button"
+				class="clay-button-secondary"
+				onclick={() => loadNodes(true)}
+				disabled={refreshing}
+			>
+				<RefreshCw size={16} class={refreshing ? 'animate-spin' : ''} />
+				<span>{refreshing ? 'Memuat...' : 'Segarkan'}</span>
+			</button>
+		</div>
 	</div>
 
 	{#if err}
 		<div class="status-danger flex items-center gap-2.5 rounded-2xl px-4 py-3 text-sm" role="alert">
 			<ShieldAlert size={18} />
 			<span>{err}</span>
+		</div>
+	{/if}
+
+	{#if !loading && (offlineCount > 0 || staleCount > 0)}
+		<div class="status-warn flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm" role="status">
+			<div class="flex items-center gap-2">
+				<AlertTriangle size={18} />
+				<span>
+					{offlineCount > 0 ? `${offlineCount} node belum online/terkonfirmasi` : ''}
+					{offlineCount > 0 && staleCount > 0 ? ' · ' : ''}
+					{staleCount > 0 ? `${staleCount} node dengan telemetri stale` : ''}
+				</span>
+			</div>
+			<a href="/opsku/servers" class="font-semibold underline">Tinjau Armada</a>
 		</div>
 	{/if}
 
@@ -172,10 +158,17 @@
 		{:else}
 			<div class="grid gap-4 md:grid-cols-2">
 				{#each nodes as node (node.id)}
+					{@const st = nodeStatusMeta(node.status, node.revoked_at)}
 					<article class="clay-card-elevated space-y-3 p-4">
 						<div class="flex items-start justify-between gap-3">
 							<div class="min-w-0">
-								<h3 class="truncate text-base font-bold text-foreground">{node.name}</h3>
+								<a
+									href="/opsku/servers/{encodeURIComponent(node.id)}"
+									class="inline-flex items-center gap-1.5 text-base font-bold text-foreground hover:text-primary"
+								>
+									<span class="truncate">{node.name}</span>
+									<ArrowRight size={14} />
+								</a>
 								<div class="mt-0.5 font-mono text-xs text-muted-foreground">
 									{node.agent_version ? `agent ${node.agent_version}` : 'versi belum dilaporkan'}
 								</div>
@@ -188,17 +181,20 @@
 								>
 									{node.env}
 								</span>
-								<span
-									class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase {node.status === 'online'
-										? 'status-ok'
-										: 'status-warn'}"
-								>
-									{node.status}
+								<span class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase {st.cls}">
+									{st.label}
 								</span>
 							</div>
 						</div>
 
-						<dl class="grid grid-cols-3 gap-2 rounded-2xl bg-card p-3 text-xs">
+						{#if node.metrics_stale && !node.revoked_at}
+							<div class="status-warn flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs">
+								<AlertTriangle size={13} />
+								<span>Telemetri stale</span>
+							</div>
+						{/if}
+
+						<dl class="grid grid-cols-2 gap-2 rounded-2xl bg-card p-3 text-xs sm:grid-cols-4">
 							<div>
 								<dt class="text-muted-foreground">CPU</dt>
 								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
@@ -217,13 +213,22 @@
 									{formatDisk(node.last_metrics?.disks)}
 								</dd>
 							</div>
+							<div>
+								<dt class="text-muted-foreground">Net RX/TX</dt>
+								<dd class="mt-0.5 font-mono font-semibold tabular-nums text-foreground">
+									{formatBps(node.last_metrics?.net_rx_bps)} / {formatBps(node.last_metrics?.net_tx_bps)}
+								</dd>
+							</div>
 						</dl>
 
 						<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
 							<span>Terakhir aktif: {formatSeen(node.last_seen_at)}</span>
-							{#if node.capabilities.length > 0}
-								<span class="font-mono">{node.capabilities.join(', ')}</span>
-							{/if}
+							<a
+								href="/opsku/servers/{encodeURIComponent(node.id)}"
+								class="font-semibold text-primary hover:underline"
+							>
+								Detail Server
+							</a>
 						</div>
 					</article>
 				{/each}

@@ -531,6 +531,8 @@ async fn session_can_read_sanitized_nodes_only_under_opsku_prefix() {
             },
         ],
         uptime_sec: 86_400,
+        net_rx_bps: None,
+        net_tx_bps: None,
     };
     sqlx::query("UPDATE nodes SET status = 'online', last_metrics_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&metrics_tick).unwrap())
@@ -907,6 +909,8 @@ async fn real_web_subpath_e2e() {
 
     for (path, expected_text) in [
         ("/opsku/dashboard", "Ringkasan Armada"),
+        ("/opsku/servers", "Kelola node armada"),
+        ("/opsku/lint", "Compose Security Linter"),
         ("/opsku/akun", "Autentikasi Dua Faktor"),
         ("/opsku/settings", "Daftar Pengguna"),
     ] {

@@ -13,12 +13,19 @@ export function getCsrfToken(): string | null {
 export class ApiError extends Error {
 	status: number;
 	retryAfter: number | null;
+	code: string | null;
 
-	constructor(status: number, message: string, retryAfter: number | null = null) {
+	constructor(
+		status: number,
+		message: string,
+		retryAfter: number | null = null,
+		code: string | null = null
+	) {
 		super(message);
 		this.name = 'ApiError';
 		this.status = status;
 		this.retryAfter = retryAfter;
+		this.code = code;
 	}
 }
 
@@ -62,20 +69,27 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 		const retryRaw = res.headers.get('retry-after');
 		const retryAfter = retryRaw ? Number.parseInt(retryRaw, 10) : null;
 		let message = `Permintaan gagal (${res.status})`;
+		let code: string | null = null;
 		if (payload && typeof payload === 'object' && 'error' in payload) {
 			const errField = (payload as { error: unknown }).error;
 			if (typeof errField === 'string' && errField.trim()) {
 				message = errField;
-			} else if (
-				errField &&
-				typeof errField === 'object' &&
-				'message' in errField &&
-				typeof (errField as { message: unknown }).message === 'string'
-			) {
-				message = (errField as { message: string }).message;
+			} else if (errField && typeof errField === 'object') {
+				if (
+					'code' in errField &&
+					typeof (errField as { code: unknown }).code === 'string'
+				) {
+					code = (errField as { code: string }).code;
+				}
+				if (
+					'message' in errField &&
+					typeof (errField as { message: unknown }).message === 'string'
+				) {
+					message = (errField as { message: string }).message;
+				}
 			}
 		}
-		throw new ApiError(res.status, message, Number.isFinite(retryAfter) ? retryAfter : null);
+		throw new ApiError(res.status, message, Number.isFinite(retryAfter) ? retryAfter : null, code);
 	}
 
 	return payload as T;
@@ -93,6 +107,11 @@ export interface NodeSummary {
 	env: string;
 	capabilities: string[];
 	detected_modules: string[];
+	features?: string[];
+	metrics_interval_secs?: number | null;
+	metrics_stale?: boolean;
+	connected?: boolean;
+	revoked_at?: number | null;
 	agent_version: string | null;
 	status: string;
 	last_seen_at: string | null;
@@ -103,7 +122,118 @@ export interface NodeSummary {
 		mem_total_mb?: number | null;
 		disks?: DiskUsage[] | null;
 		uptime_sec?: number | null;
+		net_rx_bps?: number | null;
+		net_tx_bps?: number | null;
 	} | null;
+}
+
+export interface NodeMetricPoint {
+	recorded_at: number;
+	cpu_pct: number;
+	mem_used_mb: number;
+	mem_total_mb: number;
+	disk_mount: string | null;
+	disk_used_gb: number | null;
+	disk_total_gb: number | null;
+	net_rx_bps: number | null;
+	net_tx_bps: number | null;
+}
+
+export interface NodeMetricsResponse {
+	node_id: string;
+	window: '1h' | '6h' | '24h' | string;
+	status: string;
+	connected: boolean;
+	metrics_stale: boolean;
+	disk_mount: string | null;
+	interval_secs: number | null;
+	features: string[];
+	last_seen_at: string | null;
+	revoked_at: number | null;
+	points: NodeMetricPoint[];
+}
+
+export interface RpcErrorInfo {
+	code: string;
+	message: string;
+	retryable: boolean;
+}
+
+export interface RpcResponse<T = Record<string, unknown>> {
+	ok: boolean;
+	data?: T | null;
+	error?: RpcErrorInfo | null;
+}
+
+export interface ContainerSummary {
+	id: string;
+	name: string;
+	image: string;
+	state: string;
+	status: string;
+	ports: string;
+}
+
+export interface SystemdUnitSummary {
+	unit: string;
+	load: string;
+	active: string;
+	sub: string;
+}
+
+export interface SysSnapshotData {
+	hostname?: string;
+	os?: string;
+	arch?: string;
+	kernel?: string | null;
+	detected_modules?: string[];
+	capabilities?: string[];
+	metrics?: NodeSummary['last_metrics'];
+}
+
+export interface ComposeLintFinding {
+	line: number;
+	severity: 'error' | 'warn' | string;
+	rule: string;
+	message: string;
+}
+
+export interface ComposeLintReport {
+	passed: boolean;
+	error_count: number;
+	warn_count: number;
+	findings: ComposeLintFinding[];
+}
+
+export async function findApprovedGrant(
+	nodeId: string,
+	actionScope: string,
+	resourceId: string
+): Promise<string | null> {
+	const res = await api<{
+		action_requests: Array<{
+			node_id: string | null;
+			action_scope: string;
+			resource_id: string;
+			status: string;
+			approval_id: string | null;
+			approval_expires_at: number | null;
+			approval_consumed_at: number | null;
+		}>;
+	}>('/action-requests?status=approved&limit=50');
+	const now = Math.floor(Date.now() / 1000);
+	const match = (res.action_requests ?? []).find(
+		(r) =>
+			r.status === 'approved' &&
+			r.node_id === nodeId &&
+			r.action_scope === actionScope &&
+			r.resource_id === resourceId &&
+			typeof r.approval_id === 'string' &&
+			r.approval_id.length > 0 &&
+			r.approval_consumed_at === null &&
+			(r.approval_expires_at === null || r.approval_expires_at > now)
+	);
+	return match?.approval_id ?? null;
 }
 
 export interface AuthMeResponse {

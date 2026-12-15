@@ -31,6 +31,7 @@ pub enum Action {
     ReadLogs,
     ReadBackups,
     CreateNode,
+    RevokeNode,
     DispatchRpc {
         method: String,
         params: Value,
@@ -331,6 +332,22 @@ pub fn authorize(
             AuthKind::Session if ctx.role == "admin" => Ok(Decision::Allow),
             _ => Err(AuthError::Forbidden),
         },
+        Action::RevokeNode => {
+            let allowed = match ctx.kind {
+                AuthKind::System => true,
+                AuthKind::Session if ctx.role == "admin" => true,
+                _ => false,
+            };
+            if !allowed {
+                return Err(AuthError::Forbidden);
+            }
+            let env = resolve_env(target)?;
+            if is_prod_env(env) {
+                Ok(Decision::RequireProdApproval)
+            } else {
+                Ok(Decision::Allow)
+            }
+        }
         Action::DispatchRpc {
             method,
             params,
