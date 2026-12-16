@@ -1725,7 +1725,7 @@ async fn enroll_agent(
     let token_hash = sha256_hex(req.enrollment_token.as_bytes());
     let now_str = Utc::now().to_rfc3339();
 
-    let mut tx = match state.db.begin().await {
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
         Ok(t) => t,
         Err(_) => {
             return (
