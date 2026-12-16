@@ -5,6 +5,7 @@ pub mod backups;
 pub mod config;
 pub mod crypto;
 pub mod deployments;
+pub mod edge;
 pub mod fleet;
 pub mod jobs;
 pub mod policy;
@@ -418,6 +419,7 @@ fn v1_core_routes(state: &AppState) -> Router {
         .merge(webhooks::routes(state.clone()))
         .merge(deployments::routes(state.clone()))
         .merge(backups::routes(state.clone()))
+        .merge(edge::routes(state.clone()))
 }
 
 pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {
@@ -1674,6 +1676,10 @@ pub fn spawn_backup_scheduler(state: AppState) {
     backups::spawn_backup_scheduler(state);
 }
 
+pub fn spawn_edge_firewall_reconciler(state: AppState) {
+    edge::spawn_edge_firewall_reconciler(state);
+}
+
 async fn enroll_agent(
     State(state): State<AppState>,
     Json(req): Json<EnrollRequest>,
@@ -1993,6 +1999,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                                         let st_clone = state.clone();
                                         tokio::spawn(async move {
                                             jobs::reconcile_and_dispatch_at(&st_clone, now_unix).await;
+                                            let _ = edge::reconcile_firewall_once(&st_clone).await;
                                         });
                                     }
                                 }

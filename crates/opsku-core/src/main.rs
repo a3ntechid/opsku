@@ -46,6 +46,7 @@ async fn main() {
         .with_security_config(&cfg.signing_key, cfg.sso.clone())
         .expect("failed to initialize security configuration");
     spawn_backup_scheduler(state.clone());
+    opsku_core::spawn_edge_firewall_reconciler(state.clone());
     opsku_core::jobs::spawn_job_worker(state.clone());
     let app = build_router_with_config(state, &cfg);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)

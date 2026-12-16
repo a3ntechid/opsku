@@ -15,6 +15,8 @@ pub enum TargetKind {
     Project,
     Stack,
     Database,
+    EdgeDomain,
+    FirewallRule,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,10 @@ pub enum Action {
     ReadDeployments,
     DryRunStack,
     WriteDatabase,
+    ReadEdge,
+    WriteEdge,
+    ReadFirewall,
+    WriteFirewall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +72,12 @@ pub enum Decision {
 pub fn is_read_rpc(method: &str) -> bool {
     matches!(
         method,
-        "sys.snapshot" | "svc.list" | "docker.list" | "docker.ps" | "docker.compose_lint"
+        "sys.snapshot"
+            | "svc.list"
+            | "docker.list"
+            | "docker.ps"
+            | "docker.compose_lint"
+            | "fw.observe"
     )
 }
 
@@ -410,6 +421,28 @@ pub fn authorize(
         Action::WriteStack => authorize_stack_write(ctx, target),
         Action::RotateWebhook => authorize_webhook_rotate(ctx, target),
         Action::WriteDatabase => authorize_database_write(ctx, target),
+        Action::ReadEdge | Action::ReadFirewall => authorize_read(ctx, &["read"]),
+        Action::WriteEdge => authorize_admin_target(ctx, target),
+        Action::WriteFirewall => authorize_admin_target(ctx, target),
+    }
+}
+
+fn authorize_admin_target(ctx: &AuthContext, target: &Target) -> Result<Decision, AuthError> {
+    let env = resolve_env(target)?;
+    let allowed = match ctx.kind {
+        AuthKind::System => true,
+        AuthKind::Session => ctx.role == "admin",
+        AuthKind::ApiKey => {
+            role_rank(&ctx.role) >= 3 && has_any_scope(ctx, &["write", "nodes:write"])
+        }
+    };
+    if !allowed {
+        return Err(AuthError::Forbidden);
+    }
+    if is_prod_env(env) {
+        Ok(Decision::RequireProdApproval)
+    } else {
+        Ok(Decision::Allow)
     }
 }
 

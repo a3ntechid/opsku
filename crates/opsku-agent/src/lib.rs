@@ -1,5 +1,6 @@
 pub mod databases;
 pub mod deploy;
+pub mod edge;
 pub mod jobs;
 pub mod s3;
 pub mod streams;
@@ -11,10 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, Capability, ComposeApplyParams, ComposeLintParams,
     DiskUsage, DockerActionParams, DockerLogsParams, EnrollRequest, EnrollResponse, Envelope,
-    ErrorCode, FrameKind, FwAllowTempParams, FwRevokeParams, JobAckEvent, MAX_LOG_TAIL_LINES,
-    MetricsTick, RpcRequest, RpcResponse, SafePullParams, SelfUpdateParams, SvcActionParams,
-    is_valid_image_ref, is_valid_safe_name, is_valid_sha256_hex, lint_compose_yaml,
-    render_nft_whitelist_rules, sha256_hex, sign_challenge,
+    ErrorCode, FrameKind, JobAckEvent, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse,
+    SafePullParams, SelfUpdateParams, SvcActionParams, is_valid_image_ref, is_valid_safe_name,
+    is_valid_sha256_hex, lint_compose_yaml, sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -277,6 +277,12 @@ pub fn detect_modules() -> Vec<String> {
         || Path::new("/opt/homebrew/bin/cloudflared").exists()
     {
         modules.push("cloudflared".to_string());
+    }
+    if Path::new("/usr/bin/caddy").exists()
+        || Path::new("/usr/local/bin/caddy").exists()
+        || Path::new("/opt/homebrew/bin/caddy").exists()
+    {
+        modules.push("caddy".to_string());
     }
     modules
 }
@@ -656,120 +662,6 @@ async fn handle_self_update(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
     }))
 }
 
-async fn handle_fw_allow_temp(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
-    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
-        return RpcResponse::failure(code, e.to_string(), false);
-    }
-    let Ok(p) = serde_json::from_value::<FwAllowTempParams>(req.params) else {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "expected FwAllowTempParams",
-            false,
-        );
-    };
-    let rules = match render_nft_whitelist_rules(&p) {
-        Ok(r) => r,
-        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-    };
-    let ttl_secs = p.ttl_secs.clamp(60, 86_400);
-    let expires_at = (Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
-    let table_name = format!("opsku_fw_{}", p.rule_name.replace('-', "_"));
-
-    if req.dry_run {
-        return RpcResponse::success(json!({
-            "dry_run": true,
-            "table": table_name,
-            "ttl_secs": ttl_secs,
-            "expires_at": expires_at,
-            "nft_rules": rules,
-        }));
-    }
-
-    let nft_bin = if Path::new("/usr/sbin/nft").exists() {
-        "/usr/sbin/nft"
-    } else if Path::new("/sbin/nft").exists() {
-        "/sbin/nft"
-    } else {
-        return RpcResponse::failure(
-            ErrorCode::ModuleUnavailable,
-            "nftables binary not detected on this host",
-            false,
-        );
-    };
-
-    if std::fs::create_dir_all(&cfg.state_dir).is_err() {
-        return RpcResponse::failure(ErrorCode::InternalError, "cannot prepare state_dir", false);
-    }
-    let rule_file = cfg.state_dir.join(format!("{table_name}.nft"));
-    if std::fs::write(&rule_file, &rules).is_err() {
-        return RpcResponse::failure(ErrorCode::InternalError, "failed writing nft file", false);
-    }
-    let rule_s = rule_file.to_string_lossy().to_string();
-    if let Err(e) = run_cmd(nft_bin, &["--check", "--file", &rule_s]).await {
-        return e;
-    }
-    let _ = run_cmd(nft_bin, &["delete", "table", "inet", &table_name]).await;
-    if let Err(e) = run_cmd(nft_bin, &["--file", &rule_s]).await {
-        return e;
-    }
-
-    // Auto-revoke timer guarantees temporary firewall access never lingers past TTL.
-    let bin_owned = nft_bin.to_string();
-    let tbl_owned = table_name.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(ttl_secs)).await;
-        let _ = Command::new(&bin_owned)
-            .args(["delete", "table", "inet", &tbl_owned])
-            .output()
-            .await;
-    });
-
-    RpcResponse::success(json!({
-        "table": table_name,
-        "ttl_secs": ttl_secs,
-        "expires_at": expires_at,
-        "applied": true,
-    }))
-}
-
-async fn handle_fw_revoke(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
-    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
-        return RpcResponse::failure(code, e.to_string(), false);
-    }
-    let Ok(p) = serde_json::from_value::<FwRevokeParams>(req.params) else {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "expected FwRevokeParams",
-            false,
-        );
-    };
-    if !is_valid_safe_name(&p.rule_name) || p.rule_name.contains('.') || p.rule_name.contains('@') {
-        return RpcResponse::failure(ErrorCode::ValidationFailed, "invalid rule_name", false);
-    }
-    let table_name = format!("opsku_fw_{}", p.rule_name.replace('-', "_"));
-    if req.dry_run {
-        return RpcResponse::success(json!({
-            "dry_run": true,
-            "would_delete_table": table_name,
-        }));
-    }
-    let nft_bin = if Path::new("/usr/sbin/nft").exists() {
-        "/usr/sbin/nft"
-    } else if Path::new("/sbin/nft").exists() {
-        "/sbin/nft"
-    } else {
-        return RpcResponse::failure(
-            ErrorCode::ModuleUnavailable,
-            "nftables binary not detected on this host",
-            false,
-        );
-    };
-    match run_cmd(nft_bin, &["delete", "table", "inet", &table_name]).await {
-        Ok(_) => RpcResponse::success(json!({ "table": table_name, "revoked": true })),
-        Err(e) => e,
-    }
-}
-
 async fn handle_compose_lint(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
     if let Err((code, e)) = cfg.ensure_capability(Capability::Observe) {
         return RpcResponse::failure(code, e.to_string(), false);
@@ -952,6 +844,29 @@ pub async fn dispatch_rpc(
             "backup.restore" => {
                 databases::handle_backup_restore_with_runner(cfg, rt.deploy_runner.as_ref(), req)
                     .await
+            }
+            _ => unreachable!(),
+        };
+    }
+    if matches!(
+        method,
+        "edge.route_sync" | "edge.route_remove" | "fw.allow_temp" | "fw.revoke" | "fw.observe"
+    ) {
+        return match method {
+            "edge.route_sync" => {
+                edge::handle_edge_route_sync(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "edge.route_remove" => {
+                edge::handle_edge_route_remove(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "fw.allow_temp" => {
+                edge::handle_fw_allow_temp_with_runner(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "fw.revoke" => {
+                edge::handle_fw_revoke_with_runner(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "fw.observe" => {
+                edge::handle_fw_observe_with_runner(cfg, rt.deploy_runner.as_ref(), req).await
             }
             _ => unreachable!(),
         };
@@ -1201,8 +1116,11 @@ pub(crate) async fn dispatch_rpc_prelocked(
         "backup.run" => databases::handle_backup_run_with_runner(cfg, None, req).await,
         "backup.restore" => databases::handle_backup_restore_with_runner(cfg, None, req).await,
         "agent.self_update" => handle_self_update(cfg, req).await,
-        "fw.allow_temp" => handle_fw_allow_temp(cfg, req).await,
-        "fw.revoke" => handle_fw_revoke(cfg, req).await,
+        "edge.route_sync" => edge::handle_edge_route_sync(cfg, None, req).await,
+        "edge.route_remove" => edge::handle_edge_route_remove(cfg, None, req).await,
+        "fw.allow_temp" => edge::handle_fw_allow_temp_with_runner(cfg, None, req).await,
+        "fw.revoke" => edge::handle_fw_revoke_with_runner(cfg, None, req).await,
+        "fw.observe" => edge::handle_fw_observe_with_runner(cfg, None, req).await,
         _ => RpcResponse::failure(
             ErrorCode::ValidationFailed,
             format!("unknown rpc method: {method}"),
@@ -1220,6 +1138,7 @@ pub async fn run_session_once_with_runtime(
     sk: &SigningKey,
     rt: AgentRuntime,
 ) -> Result<(), AgentError> {
+    let _ = edge::reconcile_expired_leases(cfg, rt.deploy_runner.as_ref()).await;
     let (mut ws, _) = connect_async(&cfg.core_ws_url)
         .await
         .map_err(|e| AgentError::Ws(e.to_string()))?;
@@ -1287,6 +1206,8 @@ pub async fn run_session_once_with_runtime(
             "net_bps".to_string(),
             "streams_v1".to_string(),
             "jobs_v1".to_string(),
+            "edge_v1".to_string(),
+            "fw_lease_v1".to_string(),
         ],
     };
     let hello_env = Envelope::new(
@@ -1307,8 +1228,12 @@ pub async fn run_session_once_with_runtime(
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
         cfg.metrics_interval_secs.max(1),
     ));
+    let mut lease_reaper = tokio::time::interval(std::time::Duration::from_secs(5));
     let session_res: Result<(), AgentError> = loop {
         tokio::select! {
+            _ = lease_reaper.tick() => {
+                let _ = edge::reconcile_expired_leases(cfg, rt.deploy_runner.as_ref()).await;
+            }
             _ = ticker.tick() => {
                 let mut tick = collect_metrics();
                 let (rx_bps, tx_bps) = net_tracker.sample();

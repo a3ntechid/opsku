@@ -820,6 +820,15 @@ async fn reject_action_request(
         crate::deployments::sync_from_job_tx(&mut tx, jid, "cancelled", None, now).await?;
         crate::backups::sync_from_job_tx(&mut tx, jid, "cancelled", None, now).await?;
     }
+    sqlx::query(
+        "UPDATE firewall_rules
+         SET state = 'revoked', last_error = 'approval rejected', updated_at = ?
+         WHERE request_id = ? AND state = 'awaiting_approval'",
+    )
+    .bind(now)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
 
     audit_event(
         &mut tx,
@@ -1050,6 +1059,7 @@ async fn create_approval(
     .await?;
 
     let mut queued_from_approval = false;
+    let mut fw_from_approval = false;
     if let Some((jid, existing_op, j_node_id, j_actor, j_idem)) = linked_job {
         let op_id = existing_op.unwrap_or_else(|| Uuid::new_v4().to_string());
         let op_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE id = ?")
@@ -1108,6 +1118,49 @@ async fn create_approval(
         queued_from_approval = true;
     }
 
+    let linked_fw: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT id, node_id, created_by, rule_name
+         FROM firewall_rules WHERE request_id = ? AND state = 'awaiting_approval' LIMIT 1",
+    )
+    .bind(&req_row.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((fw_id, f_node_id, f_actor, f_rule_name)) = linked_fw {
+        let op_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at)
+             VALUES (?, ?, ?, 'fw.allow_temp', ?, 0, ?, 'queued', ?)",
+        )
+        .bind(&op_id)
+        .bind(&f_node_id)
+        .bind(&f_actor)
+        .bind(format!("fw-apr-{fw_id}"))
+        .bind(&approval_id)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE firewall_rules
+             SET approval_id = ?, state = 'pending', updated_at = ?
+             WHERE id = ? AND state = 'awaiting_approval'",
+        )
+        .bind(&approval_id)
+        .bind(now)
+        .bind(&fw_id)
+        .execute(&mut *tx)
+        .await?;
+        let _ = sqlx::query(
+            "UPDATE approvals SET consumed_at = ?, consumed_operation_id = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(&op_id)
+        .bind(&approval_id)
+        .execute(&mut *tx)
+        .await;
+        let _ = f_rule_name;
+        fw_from_approval = true;
+    }
+
     audit_event(
         &mut tx,
         &admin_actor,
@@ -1129,6 +1182,12 @@ async fn create_approval(
         let st = state.clone();
         tokio::spawn(async move {
             crate::jobs::reconcile_and_dispatch_at(&st, Utc::now().timestamp()).await;
+        });
+    }
+    if fw_from_approval {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::edge::reconcile_firewall_once(&st).await;
         });
     }
 

@@ -812,9 +812,13 @@ pub struct FwAllowTempParams {
     pub iface: String,
     pub dest_ip: String,
     pub port: u16,
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub source_ips: Vec<String>,
     #[serde(default = "default_fw_ttl_secs")]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub expires_at_unix: Option<i64>,
 }
 
 fn default_fw_ttl_secs() -> u64 {
@@ -824,6 +828,61 @@ fn default_fw_ttl_secs() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FwRevokeParams {
     pub rule_name: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub iface: Option<String>,
+    #[serde(default)]
+    pub dest_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FwObserveParams {
+    #[serde(default)]
+    pub rule_name: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub iface: Option<String>,
+    #[serde(default)]
+    pub dest_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteEntry {
+    pub hostname: String,
+    pub target_port: u16,
+    #[serde(default)]
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteSyncParams {
+    pub hostname: String,
+    pub target_port: u16,
+    pub provider: String,
+    #[serde(default)]
+    pub routes: Vec<EdgeRouteEntry>,
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    #[serde(default)]
+    pub caddy_dir: Option<String>,
+    #[serde(default)]
+    pub cloudflared_config: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteRemoveParams {
+    pub hostname: String,
+    pub provider: String,
+    #[serde(default)]
+    pub remaining_routes: Vec<EdgeRouteEntry>,
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    #[serde(default)]
+    pub caddy_dir: Option<String>,
+    #[serde(default)]
+    pub cloudflared_config: Option<String>,
 }
 
 pub fn is_valid_ipv4_or_cidr(s: &str) -> bool {
@@ -835,6 +894,11 @@ pub fn is_valid_ipv4_or_cidr(s: &str) -> bool {
 }
 
 pub fn render_nft_whitelist_rules(p: &FwAllowTempParams) -> Result<String, String> {
+    if let Some(ref proto) = p.protocol
+        && !proto.trim().eq_ignore_ascii_case("tcp")
+    {
+        return Err("only tcp protocol is supported; UDP is prohibited".into());
+    }
     if !is_valid_safe_name(&p.rule_name) || p.rule_name.contains('.') || p.rule_name.contains('@') {
         return Err("invalid rule_name (alphanumeric, hyphen, underscore only)".into());
     }
@@ -1194,14 +1258,22 @@ mod tests {
             iface: "eth0".into(),
             dest_ip: "146.190.102.140".into(),
             port: 9999,
+            protocol: None,
             source_ips: vec!["115.85.78.34".into(), "203.153.107.146".into()],
             ttl_secs: 3600,
+            expires_at_unix: None,
         };
         let rendered = render_nft_whitelist_rules(&p).expect("valid rules");
         assert!(rendered.contains("table inet opsku_fw_mysql_office"));
         assert!(rendered.contains("priority -110"));
         assert!(rendered.contains("115.85.78.34, 203.153.107.146"));
         assert!(rendered.contains("counter drop"));
+
+        let bad_udp = FwAllowTempParams {
+            protocol: Some("udp".into()),
+            ..p.clone()
+        };
+        assert!(render_nft_whitelist_rules(&bad_udp).is_err());
 
         let bad = FwAllowTempParams {
             source_ips: vec!["not-an-ip; drop".into()],

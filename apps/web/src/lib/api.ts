@@ -511,3 +511,56 @@ export interface BackupScheduleSummary {
 	last_status: string | null;
 	next_run_at: string;
 }
+
+export interface EdgeDomainSummary {
+	id: string;
+	node_id: string;
+	node_name: string;
+	stack_id: string;
+	stack_name: string;
+	hostname: string;
+	target_port: number;
+	provider: 'caddy' | 'cloudflare_local' | 'cloudflare_remote' | string;
+	tunnel_id: string | null;
+	cf_account_id: string | null;
+	has_cf_token: boolean;
+	revision: number;
+	desired_state: 'pending' | 'active' | 'deleting' | string;
+	observed_state: 'unapplied' | 'active' | 'syncing' | 'error' | 'deleting' | 'deleted' | 'unsupported' | string;
+	last_synced_at: number | null;
+	last_error: string | null;
+	created_by: string;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface FirewallRuleSummary {
+	id: string;
+	node_id: string;
+	node_name: string;
+	rule_name: string;
+	iface: string;
+	dest_ip: string;
+	port: number;
+	protocol: string;
+	source_ips: string[];
+	ttl_secs: number;
+	expires_at: number;
+	state: 'awaiting_approval' | 'pending' | 'active' | 'revoke_pending' | 'revoked' | 'expired' | 'error' | string;
+	request_id: string | null;
+	created_by: string;
+	attempts: number;
+	next_retry_at: number | null;
+	last_error: string | null;
+	last_observed_at: number | null;
+	created_at: number;
+	updated_at: number;
+	revoked_at: number | null;
+}
+
+export interface FirewallRulesResponse {
+	rules: FirewallRuleSummary[];
+	detected_ip: string | null;
+	quick_allow_available: boolean;
+	quick_allow_reason: string | null;
+}
