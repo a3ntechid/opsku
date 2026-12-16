@@ -14,6 +14,7 @@ pub enum TargetKind {
     UserManagement,
     Project,
     Stack,
+    Database,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +54,7 @@ pub enum Action {
     RotateWebhook,
     ReadDeployments,
     DryRunStack,
+    WriteDatabase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +409,26 @@ pub fn authorize(
         Action::WriteProject => authorize_project_write(ctx, target),
         Action::WriteStack => authorize_stack_write(ctx, target),
         Action::RotateWebhook => authorize_webhook_rotate(ctx, target),
+        Action::WriteDatabase => authorize_database_write(ctx, target),
+    }
+}
+
+fn authorize_database_write(ctx: &AuthContext, target: &Target) -> Result<Decision, AuthError> {
+    let env = resolve_env(target)?;
+    let allowed = match ctx.kind {
+        AuthKind::System => true,
+        AuthKind::Session => role_rank(&ctx.role) >= 2,
+        AuthKind::ApiKey => {
+            role_rank(&ctx.role) >= 2 && has_any_scope(ctx, &["write", "backups:write"])
+        }
+    };
+    if !allowed {
+        return Err(AuthError::Forbidden);
+    }
+    if is_prod_env(env) {
+        Ok(Decision::RequireProdApproval)
+    } else {
+        Ok(Decision::Allow)
     }
 }
 

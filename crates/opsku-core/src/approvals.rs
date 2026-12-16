@@ -818,6 +818,7 @@ async fn reject_action_request(
         .execute(&mut *tx)
         .await?;
         crate::deployments::sync_from_job_tx(&mut tx, jid, "cancelled", None, now).await?;
+        crate::backups::sync_from_job_tx(&mut tx, jid, "cancelled", None, now).await?;
     }
 
     audit_event(
@@ -1088,6 +1089,18 @@ async fn create_approval(
             .await?;
         sqlx::query(
             "UPDATE deployments SET status = 'queued' WHERE request_id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(&req_row.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE backup_runs SET status = 'queued' WHERE request_id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(&req_row.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE backup_restores SET status = 'queued' WHERE request_id = ? AND status = 'awaiting_approval'",
         )
         .bind(&req_row.id)
         .execute(&mut *tx)

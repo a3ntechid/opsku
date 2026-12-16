@@ -814,6 +814,7 @@ async fn ingest_progress_tx(
 
     prune_old_progress_events_tx(&mut *tx, &job_id_str).await?;
     crate::deployments::sync_from_job_tx(&mut *tx, &job_id_str, "running", None, now_unix).await?;
+    crate::backups::sync_from_job_tx(&mut *tx, &job_id_str, "running", None, now_unix).await?;
 
     Ok(IngestResult {
         accepted: true,
@@ -978,6 +979,14 @@ async fn ingest_result_tx(
         now_unix,
     )
     .await?;
+    crate::backups::sync_from_job_tx(
+        &mut *tx,
+        &job_id_str,
+        &ev.status,
+        Some(&result_val),
+        now_unix,
+    )
+    .await?;
 
     audit_event(
         &mut *tx,
@@ -1132,6 +1141,7 @@ async fn mark_needs_review(
     }
     let _ =
         crate::deployments::sync_from_job_tx(&mut tx, job_id, "needs_review", None, now_unix).await;
+    let _ = crate::backups::sync_from_job_tx(&mut tx, job_id, "needs_review", None, now_unix).await;
     if audit_event(
         &mut tx,
         actor,
@@ -1246,6 +1256,7 @@ async fn mark_failed_or_retry_pre_exec(
     }
     let _ =
         crate::deployments::sync_from_job_tx(&mut tx, meta.job_id, "failed", None, now_unix).await;
+    let _ = crate::backups::sync_from_job_tx(&mut tx, meta.job_id, "failed", None, now_unix).await;
 
     if audit_event(
         &mut tx,
@@ -1600,6 +1611,41 @@ pub async fn reconcile_and_dispatch_at(state: &AppState, now_unix: i64) {
         let stored_val: Value = serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
         let params_val: Value = if target_type == "stack" && stored_val.get("stack_id").is_some() {
             match crate::deployments::hydrate_stack_job_params(state, &stored_val).await {
+                Ok(hydrated) => hydrated,
+                Err(err) => {
+                    let meta = JobRunMeta {
+                        job_id: &job_id_str,
+                        node_id: &node_id_str,
+                        actor: &actor,
+                        operation_id: operation_id.as_deref(),
+                        attempt: new_attempt,
+                        max_attempts,
+                        retryable_pre_exec: false,
+                    };
+                    mark_failed_or_retry_pre_exec(
+                        state,
+                        &meta,
+                        PreExecFailure {
+                            retryable_err: false,
+                            error_code: err.code,
+                            error_message: &err.message,
+                        },
+                        now_unix,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        } else if matches!(target_type.as_str(), "database" | "backup_schedule")
+            && matches!(
+                method.as_str(),
+                "db.provision" | "backup.run" | "backup.restore"
+            )
+            && (stored_val.get("database_id").is_some()
+                || stored_val.get("schedule_id").is_some()
+                || stored_val.get("artifact_id").is_some())
+        {
+            match crate::backups::hydrate_backup_job_params(state, &method, &stored_val).await {
                 Ok(hydrated) => hydrated,
                 Err(err) => {
                     let meta = JobRunMeta {

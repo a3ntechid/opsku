@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod approvals;
 pub mod auth;
+pub mod backups;
 pub mod config;
 pub mod crypto;
 pub mod deployments;
@@ -392,10 +393,6 @@ fn core_api_routes(state: AppState) -> Router {
         .route("/api/v1/nodes/{id}/terminal", get(node_terminal_ws))
         .route("/api/v1/nodes/{id}/logs/ws", get(node_logs_ws))
         .route("/api/v1/compose/lint", post(lint_compose_endpoint))
-        .route(
-            "/api/v1/backups/schedules",
-            get(list_backup_schedules).post(create_backup_schedule),
-        )
         .with_state(state)
 }
 
@@ -420,6 +417,7 @@ fn v1_core_routes(state: &AppState) -> Router {
         .merge(projects::routes(state.clone()))
         .merge(webhooks::routes(state.clone()))
         .merge(deployments::routes(state.clone()))
+        .merge(backups::routes(state.clone()))
 }
 
 pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {
@@ -1672,270 +1670,8 @@ async fn handle_logs_bridge_with_interval(
     state.hub.unregister_stream(channel_id).await;
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateBackupScheduleBody {
-    node_id: Uuid,
-    name: String,
-    interval_secs: i64,
-    params: serde_json::Value,
-    #[serde(default)]
-    approval_id: Option<String>,
-}
-
-async fn create_backup_schedule(
-    State(state): State<AppState>,
-    OriginalUri(orig_uri): OriginalUri,
-    headers: HeaderMap,
-    Json(body): Json<CreateBackupScheduleBody>,
-) -> Response {
-    let (ctx, _) = match approvals::resolve_for_request(
-        &state,
-        &headers,
-        orig_uri.path(),
-        &Method::POST,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return auth_error_response(e),
-    };
-    if body.name.trim().is_empty() || body.interval_secs < 300 {
-        return json_with_sec_headers(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "name required and interval_secs must be >= 300" }),
-        );
-    }
-    let id = Uuid::new_v4().to_string();
-    let op_id = Uuid::new_v4().to_string();
-    let now = Utc::now();
-    let now_unix = now.timestamp();
-    let next_run = (now + Duration::seconds(body.interval_secs)).to_rfc3339();
-    let node_id_str = body.node_id.to_string();
-
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
-        Ok(t) => t,
-        Err(_) => return auth_error_response(auth::AuthError::Unavailable),
-    };
-    let (node_name, target) = match approvals::load_node_target(&mut tx, body.node_id).await {
-        Ok(v) => v,
-        Err(e) => return auth_error_response(e),
-    };
-    let decision = match policy::authorize(&ctx, &target, &policy::Action::CreateBackupSchedule) {
-        Ok(d) => d,
-        Err(e) => return auth_error_response(e),
-    };
-    let clean_approval = body
-        .approval_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if decision == policy::Decision::RequireProdApproval {
-        let Some(ref apr_id) = clean_approval else {
-            return json_with_sec_headers(
-                StatusCode::PRECONDITION_REQUIRED,
-                json!({
-                    "error": {
-                        "code": "APPROVAL_REQUIRED",
-                        "message": "production backup schedule requires approval_id",
-                        "retryable": false
-                    }
-                }),
-            );
-        };
-        let resource_id = policy::resource_id_for_rpc("backup.run", &body.params, &node_name);
-        let schedule_payload =
-            policy::backup_schedule_hash_payload(&body.name, body.interval_secs, &body.params);
-        let expected_hash = policy::params_hash(&schedule_payload);
-        if let Err(err) = approvals::consume_approval_in_tx(
-            &mut tx,
-            &approvals::ApprovalBinding {
-                approval_id: apr_id,
-                node_id: &node_id_str,
-                action_scope: "backup.schedule",
-                resource_id: &resource_id,
-                params_hash: &expected_hash,
-                target_revision: target.revision,
-                operation_id: &op_id,
-            },
-            now_unix,
-        )
-        .await
-        {
-            let _ = tx.rollback().await;
-            if approvals::audit_denial(
-                &state,
-                &ctx.actor,
-                Some(&node_id_str),
-                "approval.consume_denied",
-                json!({
-                    "approval_id": apr_id,
-                    "method": "backup.schedule",
-                    "code": err.code,
-                }),
-            )
-            .await
-            .is_err()
-            {
-                return auth_error_response(auth::AuthError::Unavailable);
-            }
-            let mut res = err.into_response();
-            auth::security_headers(&mut res);
-            return res;
-        }
-    }
-
-    if sqlx::query(
-        "INSERT INTO backup_schedules (id, node_id, name, interval_secs, params_json, enabled, next_run_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-    )
-    .bind(&id)
-    .bind(&node_id_str)
-    .bind(body.name.trim())
-    .bind(body.interval_secs)
-    .bind(body.params.to_string())
-    .bind(&next_run)
-    .bind(now.to_rfc3339())
-    .execute(&mut *tx)
-    .await
-    .is_err()
-    {
-        return json_with_sec_headers(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "failed creating backup schedule (verify node_id)" }),
-        );
-    }
-    if sqlx::query(
-        "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at, finished_at) VALUES (?, ?, ?, 'backup.schedule', ?, 0, ?, 'succeeded', ?, ?)",
-    )
-    .bind(&op_id)
-    .bind(&node_id_str)
-    .bind(&ctx.actor)
-    .bind(format!("sched-create-{id}"))
-    .bind(&clean_approval)
-    .bind(now.to_rfc3339())
-    .bind(now.to_rfc3339())
-    .execute(&mut *tx)
-    .await
-    .is_err()
-        || approvals::audit_event(
-            &mut tx,
-            &ctx.actor,
-            Some(&node_id_str),
-            "backup.schedule.create",
-            json!({ "schedule_id": id, "name": body.name.trim() }),
-        )
-        .await
-        .is_err()
-        || tx.commit().await.is_err()
-    {
-        return auth_error_response(auth::AuthError::Unavailable);
-    }
-    json_with_sec_headers(
-        StatusCode::CREATED,
-        json!({ "id": id, "next_run_at": next_run }),
-    )
-}
-
-async fn list_backup_schedules(
-    State(state): State<AppState>,
-    OriginalUri(orig_uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    let (ctx, _) =
-        match approvals::resolve_for_request(&state, &headers, orig_uri.path(), &Method::GET).await
-        {
-            Ok(v) => v,
-            Err(e) => return auth_error_response(e),
-        };
-    if let Err(e) = policy::authorize(
-        &ctx,
-        &policy::Target {
-            kind: policy::TargetKind::BackupSchedule,
-            id: None,
-            node_id: None,
-            env: None,
-            revision: 0,
-        },
-        &policy::Action::ReadBackups,
-    ) {
-        return auth_error_response(e);
-    }
-    let rows = sqlx::query(
-        "SELECT id, node_id, name, interval_secs, params_json, enabled, last_run_at, last_status, next_run_at FROM backup_schedules ORDER BY created_at DESC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let items: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<String, _>("id"),
-                "node_id": r.get::<String, _>("node_id"),
-                "name": r.get::<String, _>("name"),
-                "interval_secs": r.get::<i64, _>("interval_secs"),
-                "params": serde_json::from_str::<serde_json::Value>(r.get("params_json"))
-                    .map(|v| approvals::sanitize_json_summary(&v))
-                    .unwrap_or(json!({})),
-                "enabled": r.get::<i64, _>("enabled") == 1,
-                "last_run_at": r.get::<Option<String>, _>("last_run_at"),
-                "last_status": r.get::<Option<String>, _>("last_status"),
-                "next_run_at": r.get::<String, _>("next_run_at"),
-            })
-        })
-        .collect();
-    json_with_sec_headers(StatusCode::OK, json!({ "schedules": items }))
-}
-
 pub fn spawn_backup_scheduler(state: AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-        loop {
-            tick.tick().await;
-            let now_str = Utc::now().to_rfc3339();
-            let due = sqlx::query(
-                "SELECT id, node_id, interval_secs, params_json FROM backup_schedules WHERE enabled = 1 AND next_run_at <= ?",
-            )
-            .bind(&now_str)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-
-            for r in due {
-                let id: String = r.get("id");
-                let node_str: String = r.get("node_id");
-                let interval_secs: i64 = r.get("interval_secs");
-                let params: serde_json::Value =
-                    serde_json::from_str(r.get("params_json")).unwrap_or(json!({}));
-                let Ok(node_id) = Uuid::parse_str(&node_str) else {
-                    continue;
-                };
-                let req = RpcRequest {
-                    idempotency_key: format!("sched-{id}-{}", Utc::now().timestamp()),
-                    actor: "scheduler".into(),
-                    timeout_ms: 55_000,
-                    dry_run: false,
-                    approval_id: None,
-                    params,
-                };
-                let status = match state.hub.call_rpc(node_id, "backup.run", req).await {
-                    Ok(resp) if resp.ok => "succeeded",
-                    _ => "failed",
-                };
-                let next_run =
-                    (Utc::now() + Duration::seconds(interval_secs.max(300))).to_rfc3339();
-                let _ = sqlx::query(
-                    "UPDATE backup_schedules SET last_run_at = ?, last_status = ?, next_run_at = ? WHERE id = ?",
-                )
-                .bind(Utc::now().to_rfc3339())
-                .bind(status)
-                .bind(&next_run)
-                .bind(&id)
-                .execute(&state.db)
-                .await;
-            }
-        }
-    });
+    backups::spawn_backup_scheduler(state);
 }
 
 async fn enroll_agent(

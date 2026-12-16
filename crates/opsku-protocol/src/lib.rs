@@ -641,6 +641,35 @@ pub enum BackupEngine {
     Directory,
     Postgres,
     Mysql,
+    Redis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    Postgres,
+    Mysql,
+    Redis,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbProvisionParams {
+    pub database_id: String,
+    pub name: String,
+    pub engine: DbEngine,
+    pub version: String,
+    pub env: String,
+    pub container_name: String,
+    pub port: u16,
+    pub data_dir: String,
+    #[serde(default)]
+    pub database_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub redis_appendonly: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +696,14 @@ pub struct BackupRunParams {
     pub database: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    #[serde(default)]
+    pub database_id: Option<String>,
     pub output_dir: String,
     #[serde(default)]
     pub s3: Option<S3UploadConfig>,
@@ -682,8 +719,28 @@ pub struct BackupRestoreParams {
     pub database: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    #[serde(default)]
+    pub database_id: Option<String>,
     #[serde(default = "default_true")]
     pub pre_restore_snapshot: bool,
+    #[serde(default)]
+    pub s3: Option<S3UploadConfig>,
+    #[serde(default)]
+    pub s3_object_key: Option<String>,
+    #[serde(default)]
+    pub s3_version_id: Option<String>,
+    #[serde(default)]
+    pub sentinel_query: Option<String>,
+    #[serde(default)]
+    pub sentinel_key: Option<String>,
+    #[serde(default)]
+    pub expected_sentinel_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,6 +1115,9 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 || kl.contains("api_key")
                 || kl.contains("access_key")
                 || kl.contains("authorization")
+                || kl.contains("mysql_pwd")
+                || kl.contains("rediscli_auth")
+                || kl.contains("pgpass")
             {
                 format!("{k}=[REDACTED]")
             } else {

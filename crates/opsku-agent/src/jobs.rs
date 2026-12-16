@@ -339,6 +339,12 @@ impl AgentJobManager {
             )
             && params.params.get("stack_id").is_some();
 
+        let is_db_or_backup = self.custom_exec.is_none()
+            && matches!(
+                params.method.as_str(),
+                "db.provision" | "backup.run" | "backup.restore"
+            );
+
         let resp = if let Some(ref custom) = self.custom_exec {
             let ctx = JobEmitCtx {
                 cfg,
@@ -385,6 +391,51 @@ impl AgentJobManager {
                 })
             });
             deploy::execute_stack_job(cfg, deploy_runner.as_ref(), rpc_req, Some(progress_fn)).await
+        } else if is_db_or_backup {
+            let ctx = JobEmitCtx {
+                cfg,
+                job_id: params.job_id,
+                attempt: params.attempt,
+                out_tx: &out_tx,
+            };
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "linting",
+                &format!("validating {}", params.method),
+            )
+            .await;
+            let r = match params.method.as_str() {
+                "db.provision" => {
+                    crate::databases::handle_db_provision(cfg, deploy_runner.as_ref(), rpc_req)
+                        .await
+                }
+                "backup.run" => {
+                    crate::databases::handle_backup_run_with_runner(
+                        cfg,
+                        deploy_runner.as_ref(),
+                        rpc_req,
+                    )
+                    .await
+                }
+                "backup.restore" => {
+                    crate::databases::handle_backup_restore_with_runner(
+                        cfg,
+                        deploy_runner.as_ref(),
+                        rpc_req,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            };
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "deploying",
+                &format!("completed {}", params.method),
+            )
+            .await;
+            r
         } else {
             let ctx = JobEmitCtx {
                 cfg,

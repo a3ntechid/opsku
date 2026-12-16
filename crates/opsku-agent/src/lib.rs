@@ -1,3 +1,4 @@
+pub mod databases;
 pub mod deploy;
 pub mod jobs;
 pub mod s3;
@@ -8,22 +9,19 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
-    AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRestoreParams, BackupRunParams,
-    Capability, ComposeApplyParams, ComposeLintParams, DiskUsage, DockerActionParams,
-    DockerLogsParams, EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind,
-    FwAllowTempParams, FwRevokeParams, JobAckEvent, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest,
-    RpcResponse, SafePullParams, SelfUpdateParams, SvcActionParams, is_valid_image_ref,
-    is_valid_safe_name, is_valid_sha256_hex, lint_compose_yaml, render_nft_whitelist_rules,
-    sha256_hex, sign_challenge,
+    AgentHello, AuthChallenge, AuthProve, Capability, ComposeApplyParams, ComposeLintParams,
+    DiskUsage, DockerActionParams, DockerLogsParams, EnrollRequest, EnrollResponse, Envelope,
+    ErrorCode, FrameKind, FwAllowTempParams, FwRevokeParams, JobAckEvent, MAX_LOG_TAIL_LINES,
+    MetricsTick, RpcRequest, RpcResponse, SafePullParams, SelfUpdateParams, SvcActionParams,
+    is_valid_image_ref, is_valid_safe_name, is_valid_sha256_hex, lint_compose_yaml,
+    render_nft_whitelist_rules, sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use sysinfo::{Disks, Networks, System};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -575,412 +573,6 @@ pub(crate) async fn execute_compose_apply_locked(
     }))
 }
 
-async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
-    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
-        return RpcResponse::failure(code, e.to_string(), false);
-    }
-    let Ok(p) = serde_json::from_value::<BackupRunParams>(req.params) else {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "expected BackupRunParams",
-            false,
-        );
-    };
-
-    let out_dir = Path::new(&p.output_dir);
-    let planned_dir = match resolve_future_dir_under(out_dir, &cfg.backup_root) {
-        Ok(dir) => dir,
-        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-    };
-
-    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-    let planned_archive = match p.engine {
-        BackupEngine::Directory => planned_dir.join(format!("dir-{stamp}.tar.gz")),
-        BackupEngine::Postgres => planned_dir.join(format!("pg-{stamp}.sql.gz")),
-        BackupEngine::Mysql => planned_dir.join(format!("mysql-{stamp}.sql.gz")),
-    };
-
-    if req.dry_run {
-        return RpcResponse::success(json!({
-            "dry_run": true,
-            "engine": p.engine,
-            "planned_archive": planned_archive.to_string_lossy(),
-        }));
-    }
-
-    if std::fs::create_dir_all(&cfg.backup_root).is_err() {
-        return RpcResponse::failure(
-            ErrorCode::InternalError,
-            "failed to prepare backup_root",
-            false,
-        );
-    }
-    if let Err(msg) = resolve_future_dir_under(out_dir, &cfg.backup_root) {
-        return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false);
-    }
-    if std::fs::create_dir_all(out_dir).is_err() {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "failed to create output_dir",
-            false,
-        );
-    }
-    let safe_out_dir = match safe_resolve_under(out_dir, std::slice::from_ref(&cfg.backup_root)) {
-        Ok(dir) => dir,
-        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-    };
-    let archive_path = match p.engine {
-        BackupEngine::Directory => safe_out_dir.join(format!("dir-{stamp}.tar.gz")),
-        BackupEngine::Postgres => safe_out_dir.join(format!("pg-{stamp}.sql.gz")),
-        BackupEngine::Mysql => safe_out_dir.join(format!("mysql-{stamp}.sql.gz")),
-    };
-
-    match p.engine {
-        BackupEngine::Directory => {
-            let safe_src = match safe_resolve_under(Path::new(&p.target), &cfg.allowed_roots) {
-                Ok(s) => s,
-                Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-            };
-            let parent = safe_src.parent().unwrap_or(Path::new("/"));
-            let leaf = match safe_src.file_name().and_then(|n| n.to_str()) {
-                Some(l) => l,
-                None => {
-                    return RpcResponse::failure(
-                        ErrorCode::ValidationFailed,
-                        "invalid source directory",
-                        false,
-                    );
-                }
-            };
-            let archive_s = archive_path.to_string_lossy().to_string();
-            let parent_s = parent.to_string_lossy().to_string();
-            if let Err(e) = run_cmd("tar", &["-czf", &archive_s, "-C", &parent_s, leaf]).await {
-                return e;
-            }
-        }
-        BackupEngine::Postgres | BackupEngine::Mysql => {
-            let (Some(db), Some(user)) = (p.database.as_deref(), p.user.as_deref()) else {
-                return RpcResponse::failure(
-                    ErrorCode::ValidationFailed,
-                    "database and user are required for SQL backups",
-                    false,
-                );
-            };
-            if !is_valid_safe_name(&p.target)
-                || !is_valid_safe_name(db)
-                || !is_valid_safe_name(user)
-            {
-                return RpcResponse::failure(
-                    ErrorCode::ValidationFailed,
-                    "invalid container, database, or user name",
-                    false,
-                );
-            }
-            if !Path::new("/var/run/docker.sock").exists() {
-                return RpcResponse::failure(
-                    ErrorCode::ModuleUnavailable,
-                    "docker socket not detected on this host",
-                    false,
-                );
-            }
-            let dump_args: Vec<&str> = match p.engine {
-                BackupEngine::Postgres => vec!["exec", &p.target, "pg_dump", "-U", user, db],
-                BackupEngine::Mysql => vec!["exec", &p.target, "mysqldump", "-u", user, db],
-                BackupEngine::Directory => unreachable!(),
-            };
-            let dump_out = match Command::new("docker").args(&dump_args).output().await {
-                Ok(o) if o.status.success() => o.stdout,
-                Ok(o) => {
-                    return RpcResponse::failure(
-                        ErrorCode::InternalError,
-                        String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                        false,
-                    );
-                }
-                Err(e) => {
-                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
-                }
-            };
-            let mut gzip = match Command::new("gzip")
-                .arg("-c")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
-                }
-            };
-            if let Some(mut stdin) = gzip.stdin.take()
-                && stdin.write_all(&dump_out).await.is_err()
-            {
-                return RpcResponse::failure(
-                    ErrorCode::InternalError,
-                    "failed writing dump stream to gzip",
-                    false,
-                );
-            }
-            let gz_out = match gzip.wait_with_output().await {
-                Ok(o) if o.status.success() => o.stdout,
-                _ => {
-                    return RpcResponse::failure(
-                        ErrorCode::InternalError,
-                        "gzip compression failed",
-                        false,
-                    );
-                }
-            };
-            if std::fs::write(&archive_path, &gz_out).is_err() {
-                return RpcResponse::failure(
-                    ErrorCode::InternalError,
-                    "failed writing backup archive",
-                    false,
-                );
-            }
-        }
-    }
-
-    // Mandatory integrity verification: gzip -t + non-empty + SHA-256
-    let archive_s = archive_path.to_string_lossy().to_string();
-    if let Err(e) = run_cmd("gzip", &["-t", &archive_s]).await {
-        return RpcResponse::failure(
-            ErrorCode::InternalError,
-            format!("backup integrity check (gzip -t) failed: {:?}", e.error),
-            false,
-        );
-    }
-    let bytes = match std::fs::read(&archive_path) {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            return RpcResponse::failure(
-                ErrorCode::InternalError,
-                "backup archive is empty or unreadable",
-                false,
-            );
-        }
-    };
-    let digest = sha256_hex(&bytes);
-    let size = bytes.len();
-    let mut s3_meta = serde_json::Value::Null;
-    if let Some(ref s3_cfg) = p.s3 {
-        let obj_name = archive_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("backup.gz");
-        match s3::upload_object(s3_cfg, obj_name, bytes).await {
-            Ok((key, etag)) => {
-                s3_meta = json!({ "bucket": s3_cfg.bucket, "key": key, "etag": etag });
-            }
-            Err(msg) => {
-                return RpcResponse::failure(
-                    ErrorCode::InternalError,
-                    format!("backup created locally ({archive_s}) but S3 upload failed: {msg}"),
-                    true,
-                );
-            }
-        }
-    }
-    RpcResponse::success(json!({
-        "archive_path": archive_s,
-        "bytes": size,
-        "sha256": digest,
-        "gzip_verified": true,
-        "s3": s3_meta,
-    }))
-}
-
-async fn handle_backup_restore(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
-    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
-        return RpcResponse::failure(code, e.to_string(), false);
-    }
-    let Ok(p) = serde_json::from_value::<BackupRestoreParams>(req.params) else {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "expected BackupRestoreParams",
-            false,
-        );
-    };
-    if !is_valid_sha256_hex(&p.expected_sha256) {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            "expected_sha256 must be 64 hex characters",
-            false,
-        );
-    }
-    let safe_archive = match safe_resolve_under(
-        Path::new(&p.archive_path),
-        std::slice::from_ref(&cfg.backup_root),
-    ) {
-        Ok(a) => a,
-        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-    };
-    let archive_s = safe_archive.to_string_lossy().to_string();
-
-    // Verify integrity + SHA-256 BEFORE touching target
-    if let Err(e) = run_cmd("gzip", &["-t", &archive_s]).await {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            format!("archive failed gzip -t: {:?}", e.error),
-            false,
-        );
-    }
-    let bytes = match std::fs::read(&safe_archive) {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            return RpcResponse::failure(
-                ErrorCode::ValidationFailed,
-                "archive is empty or unreadable",
-                false,
-            );
-        }
-    };
-    let actual_sha = sha256_hex(&bytes);
-    if !actual_sha.eq_ignore_ascii_case(&p.expected_sha256) {
-        return RpcResponse::failure(
-            ErrorCode::ValidationFailed,
-            format!(
-                "archive SHA-256 mismatch before restore: expected {}, got {actual_sha}",
-                p.expected_sha256
-            ),
-            false,
-        );
-    }
-
-    if req.dry_run {
-        return RpcResponse::success(json!({
-            "dry_run": true,
-            "archive_verified": true,
-            "sha256": actual_sha,
-            "pre_restore_snapshot": p.pre_restore_snapshot,
-        }));
-    }
-
-    let mut pre_snapshot_path: Option<String> = None;
-    match p.engine {
-        BackupEngine::Directory => {
-            let safe_target = match safe_resolve_under(Path::new(&p.target), &cfg.allowed_roots) {
-                Ok(t) => t,
-                Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
-            };
-            let parent = safe_target.parent().unwrap_or(Path::new("/"));
-            let leaf = match safe_target.file_name().and_then(|n| n.to_str()) {
-                Some(l) => l,
-                None => {
-                    return RpcResponse::failure(
-                        ErrorCode::ValidationFailed,
-                        "invalid target directory",
-                        false,
-                    );
-                }
-            };
-            if p.pre_restore_snapshot && safe_target.exists() {
-                let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-                let snap = cfg.backup_root.join(format!("pre-restore-{stamp}.tar.gz"));
-                let snap_s = snap.to_string_lossy().to_string();
-                let parent_s = parent.to_string_lossy().to_string();
-                if let Err(e) = run_cmd("tar", &["-czf", &snap_s, "-C", &parent_s, leaf]).await {
-                    return e;
-                }
-                if let Err(e) = run_cmd("gzip", &["-t", &snap_s]).await {
-                    return e;
-                }
-                pre_snapshot_path = Some(snap_s);
-            }
-            let parent_s = parent.to_string_lossy().to_string();
-            if let Err(e) = run_cmd("tar", &["-xzf", &archive_s, "-C", &parent_s]).await {
-                return e;
-            }
-        }
-        BackupEngine::Postgres | BackupEngine::Mysql => {
-            let (Some(db), Some(user)) = (p.database.as_deref(), p.user.as_deref()) else {
-                return RpcResponse::failure(
-                    ErrorCode::ValidationFailed,
-                    "database and user required for SQL restore",
-                    false,
-                );
-            };
-            if !is_valid_safe_name(&p.target)
-                || !is_valid_safe_name(db)
-                || !is_valid_safe_name(user)
-            {
-                return RpcResponse::failure(
-                    ErrorCode::ValidationFailed,
-                    "invalid container, database, or user name",
-                    false,
-                );
-            }
-            if !Path::new("/var/run/docker.sock").exists() {
-                return RpcResponse::failure(
-                    ErrorCode::ModuleUnavailable,
-                    "docker socket not detected on this host",
-                    false,
-                );
-            }
-            let sql_bytes = match Command::new("gzip")
-                .args(["-dc", &archive_s])
-                .output()
-                .await
-            {
-                Ok(o) if o.status.success() => o.stdout,
-                _ => {
-                    return RpcResponse::failure(
-                        ErrorCode::InternalError,
-                        "gzip decompression failed",
-                        false,
-                    );
-                }
-            };
-            let restore_args: Vec<&str> = match p.engine {
-                BackupEngine::Postgres => vec!["exec", "-i", &p.target, "psql", "-U", user, db],
-                BackupEngine::Mysql => vec!["exec", "-i", &p.target, "mysql", "-u", user, db],
-                BackupEngine::Directory => unreachable!(),
-            };
-            let mut child = match Command::new("docker")
-                .args(&restore_args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
-                }
-            };
-            if let Some(mut stdin) = child.stdin.take()
-                && stdin.write_all(&sql_bytes).await.is_err()
-            {
-                return RpcResponse::failure(
-                    ErrorCode::InternalError,
-                    "failed piping SQL dump to container",
-                    false,
-                );
-            }
-            match child.wait_with_output().await {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => {
-                    return RpcResponse::failure(
-                        ErrorCode::InternalError,
-                        String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                        false,
-                    );
-                }
-                Err(e) => {
-                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
-                }
-            }
-        }
-    }
-
-    RpcResponse::success(json!({
-        "restored": true,
-        "archive_path": archive_s,
-        "sha256": actual_sha,
-        "pre_restore_snapshot": pre_snapshot_path,
-    }))
-}
-
 async fn handle_self_update(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
     if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
         return RpcResponse::failure(code, e.to_string(), false);
@@ -1342,6 +934,28 @@ pub async fn dispatch_rpc(
             _ => deploy::execute_stack_job(cfg, rt.deploy_runner.as_ref(), req, None).await,
         };
     }
+    if matches!(method, "db.provision" | "backup.run" | "backup.restore") {
+        let Ok(_permit) = rt.deploy_lock.clone().try_acquire_owned() else {
+            return RpcResponse::failure(
+                ErrorCode::ConcurrencyBusy,
+                "another deploy or database operation is already in progress on this node",
+                true,
+            );
+        };
+        return match method {
+            "db.provision" => {
+                databases::handle_db_provision(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "backup.run" => {
+                databases::handle_backup_run_with_runner(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            "backup.restore" => {
+                databases::handle_backup_restore_with_runner(cfg, rt.deploy_runner.as_ref(), req)
+                    .await
+            }
+            _ => unreachable!(),
+        };
+    }
     if method == "docker.compose_apply" {
         return handle_compose_apply(cfg, rt, req).await;
     }
@@ -1583,8 +1197,9 @@ pub(crate) async fn dispatch_rpc_prelocked(
         "git.deploy_compose" => deploy::execute_stack_job(cfg, None, req, None).await,
         "docker.compose_lint" => handle_compose_lint(cfg, req).await,
         "docker.safe_pull" => handle_safe_pull(cfg, req).await,
-        "backup.run" => handle_backup_run(cfg, req).await,
-        "backup.restore" => handle_backup_restore(cfg, req).await,
+        "db.provision" => databases::handle_db_provision(cfg, None, req).await,
+        "backup.run" => databases::handle_backup_run_with_runner(cfg, None, req).await,
+        "backup.restore" => databases::handle_backup_restore_with_runner(cfg, None, req).await,
         "agent.self_update" => handle_self_update(cfg, req).await,
         "fw.allow_temp" => handle_fw_allow_temp(cfg, req).await,
         "fw.revoke" => handle_fw_revoke(cfg, req).await,

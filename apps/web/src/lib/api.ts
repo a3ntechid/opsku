@@ -434,3 +434,80 @@ export interface StackDeployActionResponse {
 	status: string;
 	deduplicated: boolean;
 }
+
+export interface ManagedDatabaseSummary {
+	id: string;
+	node_id: string;
+	node_name: string;
+	name: string;
+	engine: 'postgres' | 'mysql' | 'redis' | string;
+	version: string;
+	env: 'dev' | 'staging' | 'prod' | string;
+	container_name: string;
+	host: string;
+	port: number;
+	data_dir: string;
+	database_name: string | null;
+	username: string | null;
+	status: 'provisioning' | 'running' | 'stopped' | 'failed' | 'restore_blocked' | 'quarantined' | string;
+	schedule_id: string | null;
+	blocked_reason: string | null;
+	last_restore_at: number | null;
+	last_backup_at: number | null;
+	artifact_count: number;
+	created_by: string;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface BackupArtifactSummary {
+	id: string;
+	run_id: string | null;
+	database_id: string | null;
+	node_id: string;
+	target: string;
+	engine: string;
+	engine_version: string;
+	local_path: string;
+	s3_bucket: string | null;
+	s3_key: string | null;
+	s3_version_id: string | null;
+	s3_etag: string | null;
+	bytes: number;
+	sha256: string;
+	gzip_verified: boolean;
+	engine_verified: boolean;
+	quarantined: boolean;
+	quarantine_reason: string | null;
+	created_by: string;
+	created_at: number;
+}
+
+export interface BackupRestoreSummary {
+	id: string;
+	artifact_id: string;
+	job_id: string | null;
+	request_id: string | null;
+	pre_snapshot_artifact_id: string | null;
+	status: string;
+	sentinel_verified: boolean;
+	error_message: string | null;
+	actor: string;
+	created_at: number;
+	finished_at: number | null;
+}
+
+export interface BackupScheduleSummary {
+	id: string;
+	node_id: string;
+	database_id: string | null;
+	name: string;
+	interval_secs: number;
+	params: Record<string, unknown>;
+	enabled: boolean;
+	backfill_status: 'pending' | 'done' | 'quarantined' | string;
+	quarantine_reason: string | null;
+	last_run_at: string | null;
+	last_status: string | null;
+	next_run_at: string;
+}
