@@ -1,3 +1,4 @@
+pub mod deploy;
 pub mod jobs;
 pub mod s3;
 pub mod streams;
@@ -103,6 +104,7 @@ impl AgentConfig {
 pub struct AgentRuntime {
     pub deploy_lock: Arc<Semaphore>,
     pub job_mgr: jobs::AgentJobManager,
+    pub deploy_runner: Option<deploy::CmdRunnerFn>,
 }
 
 impl Default for AgentRuntime {
@@ -110,6 +112,7 @@ impl Default for AgentRuntime {
         Self {
             deploy_lock: Arc::new(Semaphore::new(1)),
             job_mgr: jobs::AgentJobManager::default(),
+            deploy_runner: None,
         }
     }
 }
@@ -1316,6 +1319,29 @@ pub async fn dispatch_rpc(
     method: &str,
     req: RpcRequest,
 ) -> RpcResponse {
+    if matches!(
+        method,
+        "git.deploy_compose" | "docker.compose_apply" | "docker.compose_down" | "docker.safe_pull"
+    ) && (req.params.get("stack_id").is_some()
+        || matches!(method, "git.deploy_compose" | "docker.compose_down"))
+    {
+        if let Err((code, e)) = cfg.ensure_capability(Capability::Deploy) {
+            return RpcResponse::failure(code, e.to_string(), false);
+        }
+        let Ok(_permit) = rt.deploy_lock.clone().try_acquire_owned() else {
+            return RpcResponse::failure(
+                ErrorCode::ConcurrencyBusy,
+                "another deploy is already in progress on this node",
+                true,
+            );
+        };
+        return match method {
+            "docker.compose_down" => {
+                deploy::execute_compose_down_rpc(cfg, rt.deploy_runner.as_ref(), req).await
+            }
+            _ => deploy::execute_stack_job(cfg, rt.deploy_runner.as_ref(), req, None).await,
+        };
+    }
     if method == "docker.compose_apply" {
         return handle_compose_apply(cfg, rt, req).await;
     }
@@ -1553,6 +1579,8 @@ pub(crate) async fn dispatch_rpc_prelocked(
             }
         }
         "docker.compose_apply" => execute_compose_apply_locked(cfg, req).await,
+        "docker.compose_down" => deploy::execute_compose_down_rpc(cfg, None, req).await,
+        "git.deploy_compose" => deploy::execute_stack_job(cfg, None, req, None).await,
         "docker.compose_lint" => handle_compose_lint(cfg, req).await,
         "docker.safe_pull" => handle_safe_pull(cfg, req).await,
         "backup.run" => handle_backup_run(cfg, req).await,
@@ -1569,7 +1597,14 @@ pub(crate) async fn dispatch_rpc_prelocked(
 }
 
 pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), AgentError> {
-    let rt = AgentRuntime::default();
+    run_session_once_with_runtime(cfg, sk, AgentRuntime::default()).await
+}
+
+pub async fn run_session_once_with_runtime(
+    cfg: &AgentConfig,
+    sk: &SigningKey,
+    rt: AgentRuntime,
+) -> Result<(), AgentError> {
     let (mut ws, _) = connect_async(&cfg.core_ws_url)
         .await
         .map_err(|e| AgentError::Ws(e.to_string()))?;

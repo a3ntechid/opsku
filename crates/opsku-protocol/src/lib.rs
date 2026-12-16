@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -252,6 +253,75 @@ pub struct ComposeLintParams {
     pub compose_file: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerComposeDownParams {
+    pub project: String,
+    pub compose_file: String,
+    #[serde(default)]
+    pub remove_volumes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackRollbackSnapshot {
+    pub revision_id: String,
+    pub revision_no: i64,
+    pub source_type: String,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub compose_path: Option<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackDeployParams {
+    pub stack_id: String,
+    pub stack_name: String,
+    pub project: String,
+    pub revision_id: String,
+    pub revision_no: i64,
+    pub source_type: String,
+    #[serde(default)]
+    pub approved_workspace: Option<String>,
+    #[serde(default)]
+    pub compose_path: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_commit_sha: Option<String>,
+    #[serde(default)]
+    pub git_token: Option<String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    #[serde(default)]
+    pub registry_auth: Option<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub healthcheck_url: Option<String>,
+    #[serde(default = "default_hc_timeout")]
+    pub healthcheck_timeout_secs: u64,
+    #[serde(default)]
+    pub rollback_snapshot: Option<StackRollbackSnapshot>,
+    #[serde(default)]
+    pub safe_pull: Option<SafePullParams>,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LintSeverity {
@@ -316,6 +386,9 @@ pub fn lint_compose_yaml(yaml: &str) -> ComposeLintReport {
     let mut findings = Vec::new();
     let mut in_ports = false;
     let mut in_env = false;
+    let mut in_volumes = false;
+    let mut in_include = false;
+    let mut in_env_file = false;
 
     for (idx, raw_line) in yaml.lines().enumerate() {
         let line_no = idx + 1;
@@ -328,14 +401,128 @@ pub fn lint_compose_yaml(yaml: &str) -> ComposeLintReport {
         if lower == "ports:" {
             in_ports = true;
             in_env = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
             continue;
         } else if lower == "environment:" {
             in_env = true;
             in_ports = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
+            continue;
+        } else if lower == "volumes:" {
+            in_volumes = true;
+            in_ports = false;
+            in_env = false;
+            in_include = false;
+            in_env_file = false;
+            continue;
+        } else if lower == "include:" {
+            in_include = true;
+            in_ports = false;
+            in_env = false;
+            in_volumes = false;
+            in_env_file = false;
+            continue;
+        } else if lower.starts_with("env_file:") {
+            in_env_file = lower == "env_file:";
+            in_ports = false;
+            in_env = false;
+            in_volumes = false;
+            in_include = false;
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let path_val = val.trim().trim_matches('"').trim_matches('\'');
+                if path_val.contains("..") || path_val.starts_with('/') {
+                    findings.push(ComposeLintFinding {
+                        line: line_no,
+                        severity: LintSeverity::Error,
+                        rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                        message: "env_file path escapes approved stack workspace".into(),
+                    });
+                }
+            }
             continue;
         } else if !trimmed.starts_with('-') && trimmed.ends_with(':') {
             in_ports = false;
             in_env = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
+        }
+
+        if in_include
+            && (lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("git://")
+                || lower.contains("ssh://"))
+        {
+            findings.push(ComposeLintFinding {
+                line: line_no,
+                severity: LintSeverity::Error,
+                rule: "REMOTE_COMPOSE_INCLUDE".into(),
+                message: "remote compose includes are prohibited".into(),
+            });
+        }
+
+        if (lower.starts_with("context:") || lower.starts_with("dockerfile:"))
+            && let Some((_, raw_ctx)) = trimmed.split_once(':')
+        {
+            let ctx = raw_ctx.trim().trim_matches('"').trim_matches('\'');
+            if ctx.contains("..")
+                || ctx.starts_with('/')
+                || ctx.starts_with("http://")
+                || ctx.starts_with("https://")
+                || ctx.starts_with("git://")
+            {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                    message: format!("build context '{ctx}' must stay inside stack workspace"),
+                });
+            }
+        }
+
+        if in_env_file && trimmed.starts_with('-') {
+            let p = trimmed
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if p.contains("..") || p.starts_with('/') {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                    message: format!("env_file '{p}' must remain relative inside stack workspace"),
+                });
+            }
+        }
+
+        if in_volumes && trimmed.starts_with('-') {
+            let vol = trimmed
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let host_src = vol.split(':').next().unwrap_or("");
+            if matches!(
+                host_src,
+                "/" | "/etc" | "/proc" | "/sys" | "/root" | "/var/lib/docker" | "/boot" | "/dev"
+            ) || host_src.starts_with("/etc/")
+                || host_src.starts_with("/proc/")
+                || host_src.starts_with("/sys/")
+                || host_src.starts_with("/var/lib/docker/")
+            {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "HOST_CONTROL_MOUNT".into(),
+                    message: format!("sensitive host path '{host_src}' cannot be bind-mounted"),
+                });
+            }
         }
 
         if lower.starts_with("privileged:") && lower.contains("true") {
@@ -849,6 +1036,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         let redacted = if lower.starts_with("opsku_usr_")
             || lower.starts_with("opsku_enr_")
             || lower.starts_with("adm_")
+            || lower.starts_with("whsec_")
             || lower.starts_with("ghp_")
             || lower.starts_with("gho_")
             || lower.starts_with("github_pat_")

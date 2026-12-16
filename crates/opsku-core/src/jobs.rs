@@ -813,6 +813,7 @@ async fn ingest_progress_tx(
     .await?;
 
     prune_old_progress_events_tx(&mut *tx, &job_id_str).await?;
+    crate::deployments::sync_from_job_tx(&mut *tx, &job_id_str, "running", None, now_unix).await?;
 
     Ok(IngestResult {
         accepted: true,
@@ -969,6 +970,15 @@ async fn ingest_result_tx(
         .await?;
     }
 
+    crate::deployments::sync_from_job_tx(
+        &mut *tx,
+        &job_id_str,
+        &ev.status,
+        Some(&result_val),
+        now_unix,
+    )
+    .await?;
+
     audit_event(
         &mut *tx,
         &actor,
@@ -1120,6 +1130,8 @@ async fn mark_needs_review(
         let _ = tx.rollback().await;
         return;
     }
+    let _ =
+        crate::deployments::sync_from_job_tx(&mut tx, job_id, "needs_review", None, now_unix).await;
     if audit_event(
         &mut tx,
         actor,
@@ -1232,6 +1244,8 @@ async fn mark_failed_or_retry_pre_exec(
         .execute(&mut *tx)
         .await;
     }
+    let _ =
+        crate::deployments::sync_from_job_tx(&mut tx, meta.job_id, "failed", None, now_unix).await;
 
     if audit_event(
         &mut tx,
@@ -1500,7 +1514,7 @@ pub async fn reconcile_and_dispatch_at(state: &AppState, now_unix: i64) {
     // 3. Dispatch eligible queued jobs (at most one active/ambiguous deploy per node).
     let queued_rows = sqlx::query(
         "SELECT j.id, j.node_id, j.actor, j.operation_id, j.approval_id, j.method,
-                j.idempotency_key, j.payload_json, j.exclusive_deploy,
+                j.target_type, j.idempotency_key, j.payload_json, j.exclusive_deploy,
                 j.retryable_pre_exec, j.attempt, j.max_attempts
          FROM jobs j
          JOIN nodes n ON n.id = j.node_id
@@ -1531,6 +1545,7 @@ pub async fn reconcile_and_dispatch_at(state: &AppState, now_unix: i64) {
         let operation_id: Option<String> = r.get("operation_id");
         let approval_id: Option<String> = r.get("approval_id");
         let method: String = r.get("method");
+        let target_type: String = r.get("target_type");
         let idempotency_key: String = r.get("idempotency_key");
         let payload_json: String = r.get("payload_json");
         let exclusive_deploy = r.get::<i64, _>("exclusive_deploy") == 1;
@@ -1582,7 +1597,37 @@ pub async fn reconcile_and_dispatch_at(state: &AppState, now_unix: i64) {
             continue;
         }
 
-        let params_val: Value = serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+        let stored_val: Value = serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+        let params_val: Value = if target_type == "stack" && stored_val.get("stack_id").is_some() {
+            match crate::deployments::hydrate_stack_job_params(state, &stored_val).await {
+                Ok(hydrated) => hydrated,
+                Err(err) => {
+                    let meta = JobRunMeta {
+                        job_id: &job_id_str,
+                        node_id: &node_id_str,
+                        actor: &actor,
+                        operation_id: operation_id.as_deref(),
+                        attempt: new_attempt,
+                        max_attempts,
+                        retryable_pre_exec: false,
+                    };
+                    mark_failed_or_retry_pre_exec(
+                        state,
+                        &meta,
+                        PreExecFailure {
+                            retryable_err: false,
+                            error_code: err.code,
+                            error_message: &err.message,
+                        },
+                        now_unix,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        } else {
+            stored_val
+        };
         let start_req = RpcRequest {
             idempotency_key: idempotency_key.clone(),
             actor: actor.clone(),

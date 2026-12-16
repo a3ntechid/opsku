@@ -801,6 +801,25 @@ async fn reject_action_request(
         ));
     }
 
+    let linked_jobs: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE request_id = ? AND status = 'awaiting_approval'",
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for jid in &linked_jobs {
+        sqlx::query(
+            "UPDATE jobs SET status = 'cancelled', finished_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(jid)
+        .execute(&mut *tx)
+        .await?;
+        crate::deployments::sync_from_job_tx(&mut tx, jid, "cancelled", None, now).await?;
+    }
+
     audit_event(
         &mut tx,
         &admin_actor,
@@ -1021,6 +1040,61 @@ async fn create_approval(
     .execute(&mut *tx)
     .await?;
 
+    let linked_job: Option<(String, Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT id, operation_id, node_id, actor, idempotency_key
+         FROM jobs WHERE request_id = ? AND status = 'awaiting_approval' LIMIT 1",
+    )
+    .bind(&req_row.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let mut queued_from_approval = false;
+    if let Some((jid, existing_op, j_node_id, j_actor, j_idem)) = linked_job {
+        let op_id = existing_op.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let op_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE id = ?")
+            .bind(&op_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if op_exists == 0 {
+            sqlx::query(
+                "INSERT INTO operations (id, node_id, actor, method, idempotency_key, dry_run, approval_id, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, 0, ?, 'queued', ?)",
+            )
+            .bind(&op_id)
+            .bind(&j_node_id)
+            .bind(&j_actor)
+            .bind(&req_row.action_scope)
+            .bind(&j_idem)
+            .bind(&approval_id)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE jobs SET approval_id = ?, operation_id = ?, status = 'queued', updated_at = ?
+             WHERE id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(&approval_id)
+        .bind(&op_id)
+        .bind(now)
+        .bind(&jid)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE approvals SET consumed_at = ?, consumed_operation_id = ? WHERE id = ?")
+            .bind(now)
+            .bind(&op_id)
+            .bind(&approval_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE deployments SET status = 'queued' WHERE request_id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(&req_row.id)
+        .execute(&mut *tx)
+        .await?;
+        queued_from_approval = true;
+    }
+
     audit_event(
         &mut tx,
         &admin_actor,
@@ -1037,6 +1111,13 @@ async fn create_approval(
     )
     .await?;
     tx.commit().await?;
+
+    if queued_from_approval {
+        let st = state.clone();
+        tokio::spawn(async move {
+            crate::jobs::reconcile_and_dispatch_at(&st, Utc::now().timestamp()).await;
+        });
+    }
 
     Ok((
         StatusCode::CREATED,

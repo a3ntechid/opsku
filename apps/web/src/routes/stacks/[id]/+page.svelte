@@ -13,23 +13,36 @@
 		History,
 		Lock,
 		Webhook,
-		X
+		X,
+		Play,
+		RotateCcw,
+		Eye,
+		Download,
+		Square,
+		Power,
+		Terminal
 	} from '@lucide/svelte';
 	import {
 		api,
 		ApiError,
 		setCsrfToken,
 		type AuthMeResponse,
+		type DryRunDeployResponse,
 		type RotateWebhookResponse,
+		type StackDeployActionResponse,
 		type StackDetailResponse
 	} from '$lib/api';
 	import { formatUnixDateTime } from '$lib/format';
 	import StackEditor from '$lib/StackEditor.svelte';
+	import DeploymentLog from '$lib/DeploymentLog.svelte';
+	import Approval, { type ActionRequestSummary } from '$lib/Approval.svelte';
 	import StepUpModal from '$lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 	let stackId = $derived(page.params.id ?? '');
 	let role = $derived(data.user?.role ?? 'viewer');
+	let isAdmin = $derived(role === 'admin');
+	let canRunOps = $derived(role === 'operator' || role === 'admin');
 
 	let stack = $state<StackDetailResponse | null>(null);
 	let loading = $state(true);
@@ -51,6 +64,16 @@
 	let deleteConfirmOpen = $state(false);
 	let deleteTyped = $state('');
 	let deleteBusy = $state(false);
+
+	// T8 Deploy, Dry-run, Safe Pull, Rollback, DeploymentLog & Prod Approval
+	let opBusy = $state(false);
+	let dryRunResult = $state<DryRunDeployResponse | null>(null);
+	let rollbackConfirmOpen = $state(false);
+	let logOpen = $state(false);
+	let activeDeploymentId = $state<string | null>(null);
+	let approvalModalOpen = $state(false);
+	let approvalMode = $state<'approve' | 'reject'>('approve');
+	let approvalReqItem = $state<ActionRequestSummary | null>(null);
 
 	let canEdit = $derived.by(() => {
 		if (!stack) return false;
@@ -163,6 +186,164 @@
 		}
 	}
 
+	function depStatusCls(st: string): string {
+		if (st === 'succeeded' || st === 'running') return 'status-ok';
+		if (st === 'failed' || st === 'degraded') return 'status-danger';
+		return 'status-warn';
+	}
+
+	function nextIdemKey(prefix: string): string {
+		const rand =
+			typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+				? crypto.randomUUID()
+				: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+		return `${prefix}-${rand}`;
+	}
+
+	async function runDryRunDiff() {
+		if (!stack || opBusy) return;
+		opBusy = true;
+		err = '';
+		notice = '';
+		try {
+			dryRunResult = await api<DryRunDeployResponse>(
+				`/stacks/${encodeURIComponent(stack.id)}/deploy`,
+				{
+					method: 'POST',
+					body: JSON.stringify({ dry_run: true })
+				}
+			);
+			notice = `Dry-run revisi r${dryRunResult.revision_no} tervalidasi tanpa perubahan container.`;
+		} catch (e) {
+			err = e instanceof ApiError ? e.message : 'Gagal menjalankan dry-run preview.';
+		} finally {
+			opBusy = false;
+		}
+	}
+
+	async function triggerDeploy() {
+		if (!stack || opBusy) return;
+		opBusy = true;
+		err = '';
+		notice = '';
+		const idem = nextIdemKey('deploy');
+		try {
+			const res = await api<StackDeployActionResponse>(
+				`/stacks/${encodeURIComponent(stack.id)}/deploy`,
+				{
+					method: 'POST',
+					body: JSON.stringify({ idempotency_key: idem })
+				}
+			);
+			notice =
+				res.status === 'awaiting_approval'
+					? 'Proposal deployment produksi dibuat. Reviewer admin kedua diperlukan untuk menyetujui.'
+					: `Deployment r${res.revision_no} diantrekan (${res.status}).`;
+			activeDeploymentId = res.deployment_id;
+			logOpen = true;
+			await loadStack();
+		} catch (e) {
+			if (e instanceof ApiError && e.code === 'STEP_UP_REQUIRED') {
+				requireStepUp(triggerDeploy);
+				return;
+			}
+			err = e instanceof ApiError ? e.message : 'Gagal memicu deployment.';
+		} finally {
+			opBusy = false;
+		}
+	}
+
+	async function triggerAction(action: 'start' | 'stop' | 'restart' | 'down' | 'pull') {
+		if (!stack || opBusy) return;
+		opBusy = true;
+		err = '';
+		notice = '';
+		const idem = nextIdemKey(action);
+		try {
+			const res = await api<StackDeployActionResponse>(
+				`/stacks/${encodeURIComponent(stack.id)}/action`,
+				{
+					method: 'POST',
+					body: JSON.stringify({ action, idempotency_key: idem })
+				}
+			);
+			notice =
+				res.status === 'awaiting_approval'
+					? `Proposal ${action} produksi menunggu persetujuan admin kedua.`
+					: `Aksi ${action} diantrekan.`;
+			activeDeploymentId = res.deployment_id;
+			logOpen = true;
+			await loadStack();
+		} catch (e) {
+			if (e instanceof ApiError && e.code === 'STEP_UP_REQUIRED') {
+				requireStepUp(() => triggerAction(action));
+				return;
+			}
+			err = e instanceof ApiError ? e.message : `Gagal menjalankan aksi ${action}.`;
+		} finally {
+			opBusy = false;
+		}
+	}
+
+	async function executeRollback() {
+		if (!stack || opBusy) return;
+		opBusy = true;
+		err = '';
+		notice = '';
+		const idem = nextIdemKey('rollback');
+		try {
+			const res = await api<StackDeployActionResponse>(
+				`/stacks/${encodeURIComponent(stack.id)}/rollback`,
+				{
+					method: 'POST',
+					body: JSON.stringify({
+						revision_id: stack.last_good_revision_id,
+						idempotency_key: idem
+					})
+				}
+			);
+			rollbackConfirmOpen = false;
+			notice =
+				res.status === 'awaiting_approval'
+					? 'Proposal rollback produksi menunggu persetujuan admin kedua.'
+					: `Rollback ke r${res.revision_no} diantrekan.`;
+			activeDeploymentId = res.deployment_id;
+			logOpen = true;
+			await loadStack();
+		} catch (e) {
+			if (e instanceof ApiError && e.code === 'STEP_UP_REQUIRED') {
+				rollbackConfirmOpen = false;
+				requireStepUp(executeRollback);
+				return;
+			}
+			err = e instanceof ApiError ? e.message : 'Gagal menjalankan rollback.';
+		} finally {
+			opBusy = false;
+		}
+	}
+
+	async function openApprovalModal(requestId: string, mode: 'approve' | 'reject') {
+		err = '';
+		try {
+			const res = await api<{ requests: ActionRequestSummary[] }>('/action-requests?limit=50');
+			const found = res.requests.find((r) => r.id === requestId) ?? null;
+			if (!found) {
+				err = 'Permintaan approval tidak ditemukan atau sudah kedaluwarsa.';
+				return;
+			}
+			approvalReqItem = found;
+			approvalMode = mode;
+			approvalModalOpen = true;
+		} catch (e) {
+			err = e instanceof ApiError ? e.message : 'Gagal memuat detail approval.';
+		}
+	}
+
+	function openDeploymentLog(depId: string) {
+		activeDeploymentId = depId;
+		logOpen = true;
+	}
+
 	async function copyText(tag: string, text: string) {
 		try {
 			await navigator.clipboard.writeText(text);
@@ -249,9 +430,127 @@
 					<span class="rounded-full bg-elevated px-2.5 py-1 text-xs font-medium text-muted-foreground">
 						{stack.auto_deploy ? 'Auto-Intake Aktif' : 'Manual Intake'}
 					</span>
+					<span class="rounded-full px-2.5 py-1 text-xs font-semibold uppercase {depStatusCls(stack.status)}">
+						{stack.status}
+					</span>
 				</div>
 			</div>
 		</section>
+
+		<!-- Deploy, Dry-Run, Safe Pull, Lifecycle & Rollback Controls -->
+		{#if canRunOps}
+			<section class="clay-card space-y-4 p-5 sm:p-6">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<h2 class="font-display text-lg font-semibold text-foreground">
+						Eksekusi &amp; Siklus Hidup
+					</h2>
+					{#if stack.last_good_revision_id}
+						<span class="font-mono text-xs text-muted-foreground">
+							Last good: {stack.last_good_commit_sha
+								? stack.last_good_commit_sha.slice(0, 10)
+								: stack.last_good_digest
+									? stack.last_good_digest.slice(0, 19)
+									: stack.last_good_revision_id.slice(0, 8)}
+						</span>
+					{/if}
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						class="clay-button-primary text-xs"
+						disabled={opBusy}
+						onclick={triggerDeploy}
+					>
+						<Play size={14} />
+						<span>{stack.env === 'prod' ? 'Ajukan Deploy Prod' : 'Deploy Revisi'}</span>
+					</button>
+					<button
+						type="button"
+						class="clay-button-secondary text-xs"
+						disabled={opBusy}
+						onclick={runDryRunDiff}
+					>
+						<Eye size={14} />
+						<span>Dry-Run Diff</span>
+					</button>
+					{#if stack.image_ref || stack.source_type === 'ghcr_image'}
+						<button
+							type="button"
+							class="clay-button-secondary text-xs"
+							disabled={opBusy}
+							onclick={() => triggerAction('pull')}
+						>
+							<Download size={14} />
+							<span>Safe Pull</span>
+						</button>
+					{/if}
+					<button
+						type="button"
+						class="clay-button-secondary text-xs"
+						disabled={opBusy}
+						onclick={() => triggerAction('restart')}
+					>
+						<RefreshCw size={14} />
+						<span>Restart</span>
+					</button>
+					<button
+						type="button"
+						class="clay-button-secondary text-xs"
+						disabled={opBusy}
+						onclick={() => triggerAction('stop')}
+					>
+						<Square size={14} />
+						<span>Stop</span>
+					</button>
+					<button
+						type="button"
+						class="clay-button-secondary text-xs"
+						disabled={opBusy}
+						onclick={() => triggerAction('down')}
+					>
+						<Power size={14} />
+						<span>Down</span>
+					</button>
+					{#if stack.last_good_revision_id}
+						<button
+							type="button"
+							class="clay-button-danger text-xs"
+							disabled={opBusy}
+							onclick={() => (rollbackConfirmOpen = true)}
+						>
+							<RotateCcw size={14} />
+							<span>Rollback Terverifikasi</span>
+						</button>
+					{/if}
+				</div>
+
+				{#if dryRunResult}
+					<div class="rounded-2xl border border-border/60 bg-elevated p-4 text-xs space-y-2">
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-semibold text-foreground">
+								Preview Dry-Run Revisi r{dryRunResult.revision_no}
+							</span>
+							<button
+								type="button"
+								class="underline text-muted-foreground hover:text-foreground"
+								onclick={() => (dryRunResult = null)}
+							>
+								Tutup
+							</button>
+						</div>
+						{#if dryRunResult.compose_lint}
+							<div class="text-muted-foreground">
+								Compose Linter: {dryRunResult.compose_lint.passed ? 'Lolos' : 'Error'} ({dryRunResult.compose_lint.error_count} error, {dryRunResult.compose_lint.warn_count} warning)
+							</div>
+						{/if}
+						{#if dryRunResult.preview}
+							<pre class="overflow-x-auto font-mono text-[11px] text-foreground">{JSON.stringify(dryRunResult.preview, null, 2)}</pre>
+						{/if}
+					</div>
+				{/if}
+			</section>
+		{/if}
 
 		<!-- Webhook Delivery & Secret Rotation -->
 		<section class="clay-card space-y-4 p-5 sm:p-6">
@@ -364,26 +663,48 @@
 			{/if}
 		</section>
 
-		<!-- Webhook & Intake Log (read-only) -->
+		<!-- Deployment & Delivery History -->
 		{#if stack.deployments.length > 0}
 			<section class="clay-card space-y-3 p-5 sm:p-6">
 				<h2 class="font-display text-lg font-semibold text-foreground">
-					Riwayat Delivery &amp; Proposal
+					Riwayat Deployment &amp; Proposal
 				</h2>
 				<div class="space-y-2">
 					{#each stack.deployments as dep (dep.id)}
 						<div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border/60 bg-elevated px-4 py-2.5 text-xs">
 							<div class="flex flex-wrap items-center gap-2">
-								<span class="font-mono font-semibold text-foreground">{dep.status}</span>
-								<span class="text-muted-foreground">{dep.trigger_type}</span>
-								{#if dep.request_id}
-									<a href="/opsku/audit" class="underline font-medium text-foreground">
-										Proposal Approval
-									</a>
-								{/if}
+								<span class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold uppercase {depStatusCls(dep.status)}">
+									{dep.status}
+								</span>
+								<span class="font-mono text-muted-foreground">{dep.trigger_type}</span>
+								<span class="text-muted-foreground">· {dep.actor}</span>
+								<span class="text-muted-foreground">· {formatUnixDateTime(dep.created_at)}</span>
 							</div>
-							<div class="text-muted-foreground">
-								{dep.actor} · {formatUnixDateTime(dep.created_at)}
+							<div class="flex flex-wrap items-center gap-2">
+								{#if dep.request_id && dep.status === 'awaiting_approval' && isAdmin}
+									<button
+										type="button"
+										class="clay-button-primary px-3 py-1.5 text-xs"
+										onclick={() => dep.request_id && openApprovalModal(dep.request_id, 'approve')}
+									>
+										Setujui Produksi
+									</button>
+									<button
+										type="button"
+										class="clay-button-secondary px-3 py-1.5 text-xs"
+										onclick={() => dep.request_id && openApprovalModal(dep.request_id, 'reject')}
+									>
+										Tolak
+									</button>
+								{/if}
+								<button
+									type="button"
+									class="clay-button-secondary px-3 py-1.5 text-xs"
+									onclick={() => openDeploymentLog(dep.id)}
+								>
+									<Terminal size={13} />
+									<span>Log</span>
+								</button>
 							</div>
 						</div>
 					{/each}
@@ -559,5 +880,66 @@
 		</div>
 	</div>
 {/if}
+
+<!-- Rollback Confirmation Modal -->
+{#if rollbackConfirmOpen && stack}
+	<div
+		use:portal
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+		role="dialog"
+		aria-modal="true"
+		aria-labelledby="rollback-stack-title"
+	>
+		<div class="clay-card w-full max-w-md space-y-4 p-6">
+			<div class="flex items-center justify-between">
+				<h2 id="rollback-stack-title" class="font-display text-lg font-bold text-foreground">
+					Rollback Stack {stack.name}?
+				</h2>
+				<button
+					type="button"
+					class="clay-button-secondary p-2"
+					onclick={() => (rollbackConfirmOpen = false)}
+					aria-label="Tutup konfirmasi rollback"
+				>
+					<X size={16} />
+				</button>
+			</div>
+			<p class="text-sm text-muted-foreground">
+				Stack akan dikembalikan ke revisi terverifikasi terakhir ({stack.last_good_revision_id?.slice(0, 8) ?? '-'}) dan kesehatan layanan akan diperiksa ulang.
+			</p>
+			<div class="flex justify-end gap-2">
+				<button
+					type="button"
+					class="clay-button-secondary"
+					onclick={() => (rollbackConfirmOpen = false)}
+				>
+					Batal
+				</button>
+				<button
+					type="button"
+					class="clay-button-danger"
+					disabled={opBusy}
+					onclick={executeRollback}
+				>
+					{opBusy ? 'Memproses...' : 'Jalankan Rollback'}
+				</button>
+			</div>
+		</div>
+	</div>
+{/if}
+
+<DeploymentLog
+	bind:open={logOpen}
+	deploymentId={activeDeploymentId}
+	onTerminal={() => loadStack(true)}
+/>
+
+<Approval
+	bind:open={approvalModalOpen}
+	mode={approvalMode}
+	requestItem={approvalReqItem}
+	onDone={() => loadStack(true)}
+	onNeedStepUp={() => requireStepUp(async () => {})}
+/>
 
 <StepUpModal bind:open={stepUpOpen} totpEnabled={data.totpEnabled} onVerified={onStepUpVerified} />

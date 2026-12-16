@@ -3,6 +3,7 @@ pub mod approvals;
 pub mod auth;
 pub mod config;
 pub mod crypto;
+pub mod deployments;
 pub mod fleet;
 pub mod jobs;
 pub mod policy;
@@ -90,6 +91,10 @@ impl AppState {
         self.crypto = Some(Arc::new(crypto::CryptoKey::from_secret("v1", signing_key)?));
         self.sso = sso.map(Arc::new);
         Ok(self)
+    }
+
+    pub(crate) fn public_origin(&self) -> &str {
+        &self.public_origin
     }
 
     pub(crate) fn crypto_key(&self) -> Result<&crypto::CryptoKey, approvals::PolicyError> {
@@ -414,6 +419,7 @@ fn v1_core_routes(state: &AppState) -> Router {
         .merge(jobs::routes(state.clone()))
         .merge(projects::routes(state.clone()))
         .merge(webhooks::routes(state.clone()))
+        .merge(deployments::routes(state.clone()))
 }
 
 pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {

@@ -51,6 +51,8 @@ pub enum Action {
     ReadStacks,
     WriteStack,
     RotateWebhook,
+    ReadDeployments,
+    DryRunStack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,7 +400,10 @@ pub fn authorize(
                 Err(AuthError::Forbidden)
             }
         }
-        Action::ReadProjects | Action::ReadStacks => authorize_read(ctx, &["read"]),
+        Action::ReadProjects | Action::ReadStacks | Action::ReadDeployments => {
+            authorize_read(ctx, &["read"])
+        }
+        Action::DryRunStack => authorize_non_prod_write(ctx),
         Action::WriteProject => authorize_project_write(ctx, target),
         Action::WriteStack => authorize_stack_write(ctx, target),
         Action::RotateWebhook => authorize_webhook_rotate(ctx, target),

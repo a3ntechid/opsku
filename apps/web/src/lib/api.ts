@@ -371,3 +371,66 @@ export interface RotateWebhookResponse {
 	webhook_secret: string;
 	webhook_url: string;
 }
+
+export interface DeploymentEventEntry {
+	id?: number;
+	job_id?: string;
+	attempt?: number;
+	seq: number;
+	step: string | null;
+	kind: string;
+	summary: string;
+	created_at: number;
+}
+
+export interface DeploymentDetailResponse {
+	id: string;
+	stack_id: string;
+	stack_name: string;
+	env: string;
+	node_id: string;
+	node_name: string;
+	revision_id: string;
+	revision_no: number;
+	source_type: string;
+	commit_sha: string | null;
+	image_digest: string | null;
+	manifest_hash: string;
+	job_id: string | null;
+	request_id: string | null;
+	trigger_type: string;
+	actor: string;
+	status: string;
+	step: string | null;
+	attempt: number;
+	last_seq: number;
+	has_gaps: boolean;
+	truncated_before_seq: number | null;
+	error_code: string | null;
+	error_message: string | null;
+	result: Record<string, unknown> | null;
+	events: DeploymentEventEntry[] | null;
+	created_at: number;
+	finished_at: number | null;
+}
+
+export interface DryRunDeployResponse {
+	dry_run: true;
+	stack_id: string;
+	revision_id: string;
+	revision_no: number;
+	action: string;
+	compose_lint: ComposeLintReport | null;
+	preview: Record<string, unknown> | null;
+}
+
+export interface StackDeployActionResponse {
+	id: string;
+	deployment_id: string;
+	job_id: string;
+	request_id: string | null;
+	revision_id: string;
+	revision_no: number;
+	status: string;
+	deduplicated: boolean;
+}

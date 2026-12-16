@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::{AgentConfig, AgentRuntime, dispatch_rpc_prelocked};
+use crate::{AgentConfig, AgentRuntime, deploy, dispatch_rpc_prelocked};
 
 pub type JobExecFuture = Pin<Box<dyn Future<Output = RpcResponse> + Send>>;
 pub type JobExecFn = Arc<dyn Fn(JobStartParams) -> JobExecFuture + Send + Sync>;
@@ -175,10 +176,12 @@ impl AgentJobManager {
 
         let mgr = self.clone();
         let cfg_owned = cfg.clone();
+        let deploy_runner = rt.deploy_runner.clone();
         let actor = req.actor;
         tokio::spawn(async move {
             let _permit = permit;
-            mgr.execute_job(&cfg_owned, params, actor, out_tx).await;
+            mgr.execute_job(&cfg_owned, deploy_runner, params, actor, out_tx)
+                .await;
         });
 
         RpcResponse::success(
@@ -311,43 +314,111 @@ impl AgentJobManager {
     async fn execute_job(
         &self,
         cfg: &AgentConfig,
+        deploy_runner: Option<deploy::CmdRunnerFn>,
         params: JobStartParams,
         actor: String,
         out_tx: mpsc::Sender<Envelope>,
     ) {
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let rpc_req = RpcRequest {
+            idempotency_key: params.idempotency_key.clone(),
+            actor,
+            timeout_ms: 60_000,
+            dry_run: params.dry_run,
+            approval_id: params.approval_id.clone(),
+            params: params.params.clone(),
+        };
+
+        let is_stack_deploy = self.custom_exec.is_none()
+            && matches!(
+                params.method.as_str(),
+                "git.deploy_compose"
+                    | "docker.compose_apply"
+                    | "docker.compose_down"
+                    | "docker.safe_pull"
+            )
+            && params.params.get("stack_id").is_some();
+
+        let resp = if let Some(ref custom) = self.custom_exec {
+            let ctx = JobEmitCtx {
+                cfg,
+                job_id: params.job_id,
+                attempt: params.attempt,
+                out_tx: &out_tx,
+            };
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "linting",
+                &format!("validating {}", params.method),
+            )
+            .await;
+            let r = custom(params.clone()).await;
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "deploying",
+                &format!("completed {}", params.method),
+            )
+            .await;
+            r
+        } else if is_stack_deploy {
+            let mgr_cb = self.clone();
+            let cfg_cb = cfg.clone();
+            let out_cb = out_tx.clone();
+            let seq_cb = next_seq.clone();
+            let jid = params.job_id;
+            let att = params.attempt;
+            let progress_fn: deploy::ProgressFn = Arc::new(move |step, summary| {
+                let mgr_inner = mgr_cb.clone();
+                let cfg_inner = cfg_cb.clone();
+                let out_inner = out_cb.clone();
+                let seq = seq_cb.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let ctx = JobEmitCtx {
+                        cfg: &cfg_inner,
+                        job_id: jid,
+                        attempt: att,
+                        out_tx: &out_inner,
+                    };
+                    mgr_inner.append_progress(&ctx, seq, &step, &summary).await;
+                })
+            });
+            deploy::execute_stack_job(cfg, deploy_runner.as_ref(), rpc_req, Some(progress_fn)).await
+        } else {
+            let ctx = JobEmitCtx {
+                cfg,
+                job_id: params.job_id,
+                attempt: params.attempt,
+                out_tx: &out_tx,
+            };
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "linting",
+                &format!("validating {}", params.method),
+            )
+            .await;
+            let r = dispatch_rpc_prelocked(cfg, &params.method, rpc_req).await;
+            self.append_progress(
+                &ctx,
+                next_seq.fetch_add(1, Ordering::SeqCst),
+                "deploying",
+                &format!("completed {}", params.method),
+            )
+            .await;
+            r
+        };
+
         let ctx = JobEmitCtx {
             cfg,
             job_id: params.job_id,
             attempt: params.attempt,
             out_tx: &out_tx,
         };
-
-        self.append_progress(&ctx, 1, "linting", &format!("validating {}", params.method))
+        let final_seq = next_seq.fetch_add(1, Ordering::SeqCst);
+        self.record_terminal(&ctx, final_seq, "verifying", resp)
             .await;
-
-        let resp = if let Some(ref custom) = self.custom_exec {
-            custom(params.clone()).await
-        } else {
-            let rpc_req = RpcRequest {
-                idempotency_key: params.idempotency_key.clone(),
-                actor,
-                timeout_ms: 60_000,
-                dry_run: params.dry_run,
-                approval_id: params.approval_id.clone(),
-                params: params.params.clone(),
-            };
-            dispatch_rpc_prelocked(cfg, &params.method, rpc_req).await
-        };
-
-        self.append_progress(
-            &ctx,
-            2,
-            "deploying",
-            &format!("completed {}", params.method),
-        )
-        .await;
-
-        self.record_terminal(&ctx, 3, "verifying", resp).await;
     }
 
     pub async fn handle_job_status(&self, cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
