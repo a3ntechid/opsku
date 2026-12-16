@@ -10,15 +10,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install web dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm --prefix apps/web ci
+      - name: Check SvelteKit types
+        run: npm --prefix apps/web run check
+      - name: Build production web app
+        run: npm --prefix apps/web run build
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Build opsku-core for browser E2E
+        run: cargo build --locked -p opsku-core
+      - name: Install Chromium for console E2E
+        run: npx --prefix apps/web playwright install chromium
+      - name: Run browser console E2E
+        run: npm --prefix apps/web run test:console
       - name: Validate installer syntax
         run: bash -n scripts/install-agent.sh
+      - name: Validate Compose topology
+        env:
+          OPSKU_SIGNING_KEY: synthetic-ci-signing-key-0123456789abcdef
+          OPSKU_ADMIN_TOKEN: synthetic-ci-admin-token-01234567
+        run: docker compose -f deploy/docker-compose.yml config --quiet
+      - name: Build private Web image
+        run: docker build --file Dockerfile.web -t opsku-web:ci .

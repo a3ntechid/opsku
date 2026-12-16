@@ -129,6 +129,14 @@ async fn call_core_rpc(
         .json()
         .await
         .unwrap_or_else(|_| json!({ "status": status.as_u16() }));
+    if status.as_u16() == 428 {
+        return Err(format!(
+            "APPROVAL_REQUIRED (HTTP 428): production action requires human approval in /opsku/audit: {val}"
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!("Core RPC failed (HTTP {}): {val}", status.as_u16()));
+    }
     Ok(json!({ "http_status": status.as_u16(), "response": val }))
 }
 
@@ -195,13 +203,7 @@ pub async fn handle_jsonrpc(
                             error: None,
                         });
                     };
-                    call_core_rpc(
-                        client,
-                        cfg,
-                        node_id,
-                        json!({ "method": "sys.snapshot", "actor": "mcp" }),
-                    )
-                    .await
+                    call_core_rpc(client, cfg, node_id, json!({ "method": "sys.snapshot" })).await
                 }
                 "opsku_docker_logs" => {
                     let Some(node_id) = args.get("node_id").and_then(Value::as_str) else {
@@ -221,7 +223,6 @@ pub async fn handle_jsonrpc(
                         node_id,
                         json!({
                             "method": "docker.logs",
-                            "actor": "mcp",
                             "params": {
                                 "container": args.get("container").cloned().unwrap_or(Value::Null),
                                 "tail": args.get("tail").cloned().unwrap_or(json!(100))
@@ -249,7 +250,6 @@ pub async fn handle_jsonrpc(
                         node_id,
                         json!({
                             "method": "backup.run",
-                            "actor": "mcp",
                             "dry_run": dry_run,
                             "params": {
                                 "engine": args.get("engine").cloned().unwrap_or(Value::Null),
@@ -281,7 +281,6 @@ pub async fn handle_jsonrpc(
                         node_id,
                         json!({
                             "method": "fw.allow_temp",
-                            "actor": "mcp",
                             "dry_run": dry_run,
                             "approval_id": args.get("approval_id").cloned().unwrap_or(Value::Null),
                             "params": {

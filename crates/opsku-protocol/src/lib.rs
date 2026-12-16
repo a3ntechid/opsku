@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -125,6 +126,10 @@ pub struct AgentHello {
     pub arch: String,
     pub capabilities: Vec<Capability>,
     pub detected_modules: Vec<String>,
+    #[serde(default)]
+    pub metrics_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +147,10 @@ pub struct MetricsTick {
     pub mem_total_mb: u64,
     pub disks: Vec<DiskUsage>,
     pub uptime_sec: u64,
+    #[serde(default)]
+    pub net_rx_bps: Option<u64>,
+    #[serde(default)]
+    pub net_tx_bps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +253,75 @@ pub struct ComposeLintParams {
     pub compose_file: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerComposeDownParams {
+    pub project: String,
+    pub compose_file: String,
+    #[serde(default)]
+    pub remove_volumes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackRollbackSnapshot {
+    pub revision_id: String,
+    pub revision_no: i64,
+    pub source_type: String,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub compose_path: Option<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackDeployParams {
+    pub stack_id: String,
+    pub stack_name: String,
+    pub project: String,
+    pub revision_id: String,
+    pub revision_no: i64,
+    pub source_type: String,
+    #[serde(default)]
+    pub approved_workspace: Option<String>,
+    #[serde(default)]
+    pub compose_path: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_commit_sha: Option<String>,
+    #[serde(default)]
+    pub git_token: Option<String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    #[serde(default)]
+    pub registry_auth: Option<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub healthcheck_url: Option<String>,
+    #[serde(default = "default_hc_timeout")]
+    pub healthcheck_timeout_secs: u64,
+    #[serde(default)]
+    pub rollback_snapshot: Option<StackRollbackSnapshot>,
+    #[serde(default)]
+    pub safe_pull: Option<SafePullParams>,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LintSeverity {
@@ -308,6 +386,9 @@ pub fn lint_compose_yaml(yaml: &str) -> ComposeLintReport {
     let mut findings = Vec::new();
     let mut in_ports = false;
     let mut in_env = false;
+    let mut in_volumes = false;
+    let mut in_include = false;
+    let mut in_env_file = false;
 
     for (idx, raw_line) in yaml.lines().enumerate() {
         let line_no = idx + 1;
@@ -320,14 +401,128 @@ pub fn lint_compose_yaml(yaml: &str) -> ComposeLintReport {
         if lower == "ports:" {
             in_ports = true;
             in_env = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
             continue;
         } else if lower == "environment:" {
             in_env = true;
             in_ports = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
+            continue;
+        } else if lower == "volumes:" {
+            in_volumes = true;
+            in_ports = false;
+            in_env = false;
+            in_include = false;
+            in_env_file = false;
+            continue;
+        } else if lower == "include:" {
+            in_include = true;
+            in_ports = false;
+            in_env = false;
+            in_volumes = false;
+            in_env_file = false;
+            continue;
+        } else if lower.starts_with("env_file:") {
+            in_env_file = lower == "env_file:";
+            in_ports = false;
+            in_env = false;
+            in_volumes = false;
+            in_include = false;
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let path_val = val.trim().trim_matches('"').trim_matches('\'');
+                if path_val.contains("..") || path_val.starts_with('/') {
+                    findings.push(ComposeLintFinding {
+                        line: line_no,
+                        severity: LintSeverity::Error,
+                        rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                        message: "env_file path escapes approved stack workspace".into(),
+                    });
+                }
+            }
             continue;
         } else if !trimmed.starts_with('-') && trimmed.ends_with(':') {
             in_ports = false;
             in_env = false;
+            in_volumes = false;
+            in_include = false;
+            in_env_file = false;
+        }
+
+        if in_include
+            && (lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("git://")
+                || lower.contains("ssh://"))
+        {
+            findings.push(ComposeLintFinding {
+                line: line_no,
+                severity: LintSeverity::Error,
+                rule: "REMOTE_COMPOSE_INCLUDE".into(),
+                message: "remote compose includes are prohibited".into(),
+            });
+        }
+
+        if (lower.starts_with("context:") || lower.starts_with("dockerfile:"))
+            && let Some((_, raw_ctx)) = trimmed.split_once(':')
+        {
+            let ctx = raw_ctx.trim().trim_matches('"').trim_matches('\'');
+            if ctx.contains("..")
+                || ctx.starts_with('/')
+                || ctx.starts_with("http://")
+                || ctx.starts_with("https://")
+                || ctx.starts_with("git://")
+            {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                    message: format!("build context '{ctx}' must stay inside stack workspace"),
+                });
+            }
+        }
+
+        if in_env_file && trimmed.starts_with('-') {
+            let p = trimmed
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if p.contains("..") || p.starts_with('/') {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "UNSAFE_COMPOSE_CONTEXT".into(),
+                    message: format!("env_file '{p}' must remain relative inside stack workspace"),
+                });
+            }
+        }
+
+        if in_volumes && trimmed.starts_with('-') {
+            let vol = trimmed
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let host_src = vol.split(':').next().unwrap_or("");
+            if matches!(
+                host_src,
+                "/" | "/etc" | "/proc" | "/sys" | "/root" | "/var/lib/docker" | "/boot" | "/dev"
+            ) || host_src.starts_with("/etc/")
+                || host_src.starts_with("/proc/")
+                || host_src.starts_with("/sys/")
+                || host_src.starts_with("/var/lib/docker/")
+            {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "HOST_CONTROL_MOUNT".into(),
+                    message: format!("sensitive host path '{host_src}' cannot be bind-mounted"),
+                });
+            }
         }
 
         if lower.starts_with("privileged:") && lower.contains("true") {
@@ -446,6 +641,35 @@ pub enum BackupEngine {
     Directory,
     Postgres,
     Mysql,
+    Redis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    Postgres,
+    Mysql,
+    Redis,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbProvisionParams {
+    pub database_id: String,
+    pub name: String,
+    pub engine: DbEngine,
+    pub version: String,
+    pub env: String,
+    pub container_name: String,
+    pub port: u16,
+    pub data_dir: String,
+    #[serde(default)]
+    pub database_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub redis_appendonly: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +696,14 @@ pub struct BackupRunParams {
     pub database: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    #[serde(default)]
+    pub database_id: Option<String>,
     pub output_dir: String,
     #[serde(default)]
     pub s3: Option<S3UploadConfig>,
@@ -487,8 +719,28 @@ pub struct BackupRestoreParams {
     pub database: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub engine_version: Option<String>,
+    #[serde(default)]
+    pub database_id: Option<String>,
     #[serde(default = "default_true")]
     pub pre_restore_snapshot: bool,
+    #[serde(default)]
+    pub s3: Option<S3UploadConfig>,
+    #[serde(default)]
+    pub s3_object_key: Option<String>,
+    #[serde(default)]
+    pub s3_version_id: Option<String>,
+    #[serde(default)]
+    pub sentinel_query: Option<String>,
+    #[serde(default)]
+    pub sentinel_key: Option<String>,
+    #[serde(default)]
+    pub expected_sentinel_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,9 +812,13 @@ pub struct FwAllowTempParams {
     pub iface: String,
     pub dest_ip: String,
     pub port: u16,
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub source_ips: Vec<String>,
     #[serde(default = "default_fw_ttl_secs")]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub expires_at_unix: Option<i64>,
 }
 
 fn default_fw_ttl_secs() -> u64 {
@@ -572,6 +828,61 @@ fn default_fw_ttl_secs() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FwRevokeParams {
     pub rule_name: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub iface: Option<String>,
+    #[serde(default)]
+    pub dest_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FwObserveParams {
+    #[serde(default)]
+    pub rule_name: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub iface: Option<String>,
+    #[serde(default)]
+    pub dest_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteEntry {
+    pub hostname: String,
+    pub target_port: u16,
+    #[serde(default)]
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteSyncParams {
+    pub hostname: String,
+    pub target_port: u16,
+    pub provider: String,
+    #[serde(default)]
+    pub routes: Vec<EdgeRouteEntry>,
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    #[serde(default)]
+    pub caddy_dir: Option<String>,
+    #[serde(default)]
+    pub cloudflared_config: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRouteRemoveParams {
+    pub hostname: String,
+    pub provider: String,
+    #[serde(default)]
+    pub remaining_routes: Vec<EdgeRouteEntry>,
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    #[serde(default)]
+    pub caddy_dir: Option<String>,
+    #[serde(default)]
+    pub cloudflared_config: Option<String>,
 }
 
 pub fn is_valid_ipv4_or_cidr(s: &str) -> bool {
@@ -583,6 +894,11 @@ pub fn is_valid_ipv4_or_cidr(s: &str) -> bool {
 }
 
 pub fn render_nft_whitelist_rules(p: &FwAllowTempParams) -> Result<String, String> {
+    if let Some(ref proto) = p.protocol
+        && !proto.trim().eq_ignore_ascii_case("tcp")
+    {
+        return Err("only tcp protocol is supported; UDP is prohibited".into());
+    }
     if !is_valid_safe_name(&p.rule_name) || p.rule_name.contains('.') || p.rule_name.contains('@') {
         return Err("invalid rule_name (alphanumeric, hyphen, underscore only)".into());
     }
@@ -644,14 +960,21 @@ pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
     match method {
         "svc.action" => matches!(
             params.get("action").and_then(|v| v.as_str()),
-            Some("stop" | "restart")
+            Some("start" | "stop" | "restart" | "reload")
         ),
         "docker.action" => matches!(
             params.get("action").and_then(|v| v.as_str()),
-            Some("stop" | "restart" | "remove")
+            Some("start" | "stop" | "restart" | "remove" | "kill")
         ),
         "docker.compose_apply"
         | "docker.compose_down"
+        | "docker.safe_pull"
+        | "backup.run"
+        | "backup.restore"
+        | "git.deploy_compose"
+        | "edge.route_sync"
+        | "edge.route_remove"
+        | "db.provision"
         | "agent.self_update"
         | "fw.apply"
         | "fw.allow_temp"
@@ -724,6 +1047,163 @@ pub fn verify_challenge(
         .map_err(|_| ProtocolError::SignatureMismatch)
 }
 
+pub const MAX_JOB_SUMMARY_CHARS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStartParams {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub idempotency_key: String,
+    pub method: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStartAck {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub accepted: bool,
+    #[serde(default)]
+    pub already_recorded: bool,
+    #[serde(default)]
+    pub current_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusParams {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobEventEntry {
+    pub seq: u64,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub kind: String,
+    pub summary: String,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusReply {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub state: String,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub replayed_events: Vec<JobEventEntry>,
+    #[serde(default)]
+    pub result: Option<RpcResponse>,
+    #[serde(default)]
+    pub terminal_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobProgressEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub seq: u64,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobResultEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub seq: u64,
+    pub status: String,
+    #[serde(default)]
+    pub step: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobAckEvent {
+    pub job_id: Uuid,
+    pub attempt: u32,
+    pub acked_seq: u64,
+}
+
+pub fn is_valid_job_step(step: &str) -> bool {
+    !step.is_empty()
+        && step.len() <= 32
+        && step
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Redacts credentials, bearer tokens, and URL userinfo from progress/result summaries.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_JOB_SUMMARY_CHARS));
+    for word in input.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_end_matches(char::is_whitespace);
+        let ws = &word[trimmed.len()..];
+        let lower = trimmed.to_ascii_lowercase();
+        let redacted = if lower.starts_with("opsku_usr_")
+            || lower.starts_with("opsku_enr_")
+            || lower.starts_with("adm_")
+            || lower.starts_with("whsec_")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("github_pat_")
+        {
+            "[REDACTED]".to_string()
+        } else if let Some(scheme_pos) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_pos + 3..];
+            if let Some(at_pos) = after_scheme.find('@') {
+                let host_part = &after_scheme[at_pos + 1..];
+                format!("{}://***:***@{host_part}", &trimmed[..scheme_pos])
+            } else {
+                trimmed.to_string()
+            }
+        } else if let Some((k, _)) = trimmed.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("password")
+                || kl.contains("secret")
+                || kl.contains("token")
+                || kl.contains("api_key")
+                || kl.contains("access_key")
+                || kl.contains("authorization")
+                || kl.contains("mysql_pwd")
+                || kl.contains("rediscli_auth")
+                || kl.contains("pgpass")
+            {
+                format!("{k}=[REDACTED]")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        out.push_str(&redacted);
+        out.push_str(ws);
+        if out.chars().count() >= MAX_JOB_SUMMARY_CHARS {
+            break;
+        }
+    }
+    let clean: String = out
+        .chars()
+        .take(MAX_JOB_SUMMARY_CHARS)
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    clean
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,14 +1258,22 @@ mod tests {
             iface: "eth0".into(),
             dest_ip: "146.190.102.140".into(),
             port: 9999,
+            protocol: None,
             source_ips: vec!["115.85.78.34".into(), "203.153.107.146".into()],
             ttl_secs: 3600,
+            expires_at_unix: None,
         };
         let rendered = render_nft_whitelist_rules(&p).expect("valid rules");
         assert!(rendered.contains("table inet opsku_fw_mysql_office"));
         assert!(rendered.contains("priority -110"));
         assert!(rendered.contains("115.85.78.34, 203.153.107.146"));
         assert!(rendered.contains("counter drop"));
+
+        let bad_udp = FwAllowTempParams {
+            protocol: Some("udp".into()),
+            ..p.clone()
+        };
+        assert!(render_nft_whitelist_rules(&bad_udp).is_err());
 
         let bad = FwAllowTempParams {
             source_ips: vec!["not-an-ip; drop".into()],

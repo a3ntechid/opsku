@@ -16,8 +16,17 @@ const ADMIN_TOKEN: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 #[tokio::test]
 async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
     let db = init_db("sqlite::memory:").await.expect("init db");
-    let state = AppState::new(db.clone(), ADMIN_TOKEN.into());
-    let app = build_router(state);
+    let state = AppState::new(db.clone(), ADMIN_TOKEN.into())
+        .with_browser_config("http://127.0.0.1".into(), Vec::new())
+        .with_security_config("ws-e2e-signing-key-0123456789abcdef01", None)
+        .unwrap();
+    let app = build_router_with_base(state.clone(), "/opsku");
+    let approver_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users (id, name, email, role, active, allow_shell) VALUES (?, 'Approver', 'approver@example.com', 'admin', 1, 1)")
+        .bind(&approver_id)
+        .execute(&db)
+        .await
+        .unwrap();
 
     let create_res = app
         .clone()
@@ -134,7 +143,46 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
         serde_json::from_slice(&guard_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(guard_body.error.unwrap().code, ErrorCode::ApprovalRequired);
 
-    // 3. With approval_id -> reaches agent, still denied by missing Deploy capability!
+    // 3a. Forged approval_id is rejected (409), never reaches agent!
+    let deploy_params = json!({ "project": "app", "compose_file": "/tmp/compose.yml" });
+    let forged_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/nodes/{node_id}/rpc"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "method": "docker.compose_apply",
+                        "idempotency_key": "dep-forged-approval",
+                        "approval_id": "apr_2026_002",
+                        "params": deploy_params
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_res.status(), StatusCode::CONFLICT);
+
+    // 3b. With real valid single-use approval_id -> reaches agent, still denied by missing Deploy capability!
+    let now_unix = chrono::Utc::now().timestamp();
+    let cur_rev: i64 = sqlx::query_scalar("SELECT revision FROM node_revisions WHERE node_id = ?")
+        .bind(node_id.to_string())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let dep_req_id = Uuid::new_v4().to_string();
+    let dep_apr_id = Uuid::new_v4().to_string();
+    let dep_hash = opsku_core::policy::params_hash(&deploy_params);
+    sqlx::query("INSERT INTO action_requests (id, requester_actor, node_id, action_scope, resource_id, params_hash, params_json, target_revision, reason, status, expires_at, created_at) VALUES (?, 'system', ?, 'docker.compose_apply', 'app', ?, ?, ?, 'e2e deploy', 'approved', ?, ?)")
+        .bind(&dep_req_id).bind(node_id.to_string()).bind(&dep_hash).bind(deploy_params.to_string()).bind(cur_rev).bind(now_unix + 3600).bind(now_unix).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO approvals (id, request_id, issued_by_actor, issued_by_user_id, node_id, action_scope, resource_id, params_hash, target_revision, typed_name, reason, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'docker.compose_apply', 'app', ?, ?, 'app', 'e2e ok', ?, ?)")
+        .bind(&dep_apr_id).bind(&dep_req_id).bind(format!("user:{approver_id}")).bind(&approver_id).bind(node_id.to_string()).bind(&dep_hash).bind(cur_rev).bind(now_unix + 300).bind(now_unix).execute(&db).await.unwrap();
+
     let cap_res = app
         .clone()
         .oneshot(
@@ -147,8 +195,8 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
                     json!({
                         "method": "docker.compose_apply",
                         "idempotency_key": "dep-with-approval",
-                        "approval_id": "apr_2026_002",
-                        "params": { "project": "app", "compose_file": "/tmp/compose.yml" }
+                        "approval_id": dep_apr_id,
+                        "params": deploy_params
                     })
                     .to_string(),
                 ))
@@ -161,7 +209,21 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
         serde_json::from_slice(&cap_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(cap_body.error.unwrap().code, ErrorCode::CapabilityDenied);
 
-    // 4. Verified directory backup over WS RPC succeeds with gzip_verified + real archive
+    // 4. Verified directory backup over WS RPC on prod requires real approval grant
+    let bak_params = json!({
+        "engine": "directory",
+        "target": data_dir.to_string_lossy(),
+        "output_dir": backup_dir.to_string_lossy()
+    });
+    let bak_res_id = data_dir.to_string_lossy().to_string();
+    let bak_req_id = Uuid::new_v4().to_string();
+    let bak_apr_id = Uuid::new_v4().to_string();
+    let bak_hash = opsku_core::policy::params_hash(&bak_params);
+    sqlx::query("INSERT INTO action_requests (id, requester_actor, node_id, action_scope, resource_id, params_hash, params_json, target_revision, reason, status, expires_at, created_at) VALUES (?, 'system', ?, 'backup.run', ?, ?, ?, ?, 'e2e backup', 'approved', ?, ?)")
+        .bind(&bak_req_id).bind(node_id.to_string()).bind(&bak_res_id).bind(&bak_hash).bind(bak_params.to_string()).bind(cur_rev).bind(now_unix + 3600).bind(now_unix).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO approvals (id, request_id, issued_by_actor, issued_by_user_id, node_id, action_scope, resource_id, params_hash, target_revision, typed_name, reason, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'backup.run', ?, ?, ?, ?, 'e2e ok', ?, ?)")
+        .bind(&bak_apr_id).bind(&bak_req_id).bind(format!("user:{approver_id}")).bind(&approver_id).bind(node_id.to_string()).bind(&bak_res_id).bind(&bak_hash).bind(cur_rev).bind(&bak_res_id).bind(now_unix + 300).bind(now_unix).execute(&db).await.unwrap();
+
     let bak_res = app
         .clone()
         .oneshot(
@@ -174,11 +236,8 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
                     json!({
                         "method": "backup.run",
                         "idempotency_key": "bak-e2e-1",
-                        "params": {
-                            "engine": "directory",
-                            "target": data_dir.to_string_lossy(),
-                            "output_dir": backup_dir.to_string_lossy()
-                        }
+                        "approval_id": bak_apr_id,
+                        "params": bak_params
                     })
                     .to_string(),
                 ))
@@ -300,8 +359,11 @@ async fn pty_terminal_denied_without_shell_and_executes_when_opted_in() {
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     let db = init_db("sqlite::memory:").await.expect("init db");
-    let state = AppState::new(db.clone(), ADMIN_TOKEN.into());
-    let app = build_router(state);
+    let state = AppState::new(db.clone(), ADMIN_TOKEN.into())
+        .with_browser_config("http://127.0.0.1".into(), Vec::new())
+        .with_security_config("ws-e2e-signing-key-0123456789abcdef01", None)
+        .unwrap();
+    let app = build_router_with_base(state.clone(), "/opsku");
 
     let create_res = app
         .clone()
@@ -367,8 +429,33 @@ async fn pty_terminal_denied_without_shell_and_executes_when_opted_in() {
     });
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    let term_url = format!("ws://{addr}/api/v1/nodes/{node_id}/terminal?token={ADMIN_TOKEN}");
-    let (mut ws1, _) = connect_async(&term_url).await.expect("connect term ws");
+    // R4: ?token= query-string auth MUST be rejected
+    let legacy_url = format!("ws://{addr}/api/v1/nodes/{node_id}/terminal?token={ADMIN_TOKEN}");
+    assert!(connect_async(&legacy_url).await.is_err());
+
+    // Create valid human session with allow_shell=1 for dev PTY test
+    let shell_user = Uuid::new_v4().to_string();
+    let raw_sess = opsku_protocol::generate_nonce_b64();
+    let sess_hash = opsku_protocol::sha256_hex(raw_sess.as_bytes());
+    let now_u = chrono::Utc::now().timestamp();
+    sqlx::query("INSERT INTO users (id, name, email, role, active, allow_shell) VALUES (?, 'ShellAdmin', 'shell@example.com', 'admin', 1, 1)")
+        .bind(&shell_user).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO user_sessions (id, token_hash, user_id, credential_revision, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, 1, ?, ?, ?)")
+        .bind(Uuid::new_v4().to_string()).bind(&sess_hash).bind(&shell_user).bind(now_u).bind(now_u).bind(now_u + 3600).execute(&db).await.unwrap();
+
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let term_url = format!("ws://{addr}/opsku/api/v1/nodes/{node_id}/terminal");
+    let make_req = || {
+        let mut r = term_url.as_str().into_client_request().unwrap();
+        r.headers_mut()
+            .insert("origin", "http://127.0.0.1".parse().unwrap());
+        r.headers_mut().insert(
+            "cookie",
+            format!("opsku_session={raw_sess}").parse().unwrap(),
+        );
+        r
+    };
+    let (mut ws1, _) = connect_async(make_req()).await.expect("connect term ws");
     let first = tokio::time::timeout(Duration::from_secs(3), ws1.next())
         .await
         .expect("timeout")
@@ -397,7 +484,7 @@ async fn pty_terminal_denied_without_shell_and_executes_when_opted_in() {
     });
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    let (mut ws2, _) = connect_async(&term_url).await.expect("connect term ws 2");
+    let (mut ws2, _) = connect_async(make_req()).await.expect("connect term ws 2");
     let send_cmd = Envelope::new(
         FrameKind::Stream,
         "term.data",
