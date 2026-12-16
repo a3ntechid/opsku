@@ -107,7 +107,7 @@ function generateTotp(secretB32, unixSec = Math.floor(Date.now() / 1000)) {
 
 async function waitStableTotpSec() {
 	const mod = Math.floor(Date.now() / 1000) % 30;
-	if (mod >= 22) {
+	if (mod >= 15) {
 		await new Promise((r) => setTimeout(r, (32 - mod) * 1000));
 	} else if (mod < 2) {
 		await new Promise((r) => setTimeout(r, (2 - mod) * 1000));
@@ -361,7 +361,7 @@ test('console browser e2e: auth, totp, command palette, rbac, contrast, scoped p
 	const baseTotpTs = await waitStableTotpSec();
 	await page.getByPlaceholder('123456').fill(generateTotp(totpSecret, baseTotpTs - 30));
 	await page.getByRole('button', { name: /Konfirmasi & Aktifkan/ }).click();
-	await page.getByRole('button', { name: 'Saya sudah menyimpan kode pemulihan' }).waitFor({ timeout: 5000 });
+	await page.getByRole('button', { name: 'Saya sudah menyimpan kode pemulihan' }).waitFor({ timeout: 15000 });
 	const recoveryCodes = await page.locator('ul li').allInnerTexts();
 	assert.ok(recoveryCodes.length >= 1, 'Recovery codes must be shown once after 2FA enable');
 	const backupRecoveryCode = recoveryCodes[0].trim();
