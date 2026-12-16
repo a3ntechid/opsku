@@ -72,7 +72,7 @@
 				totpCode = '';
 				return;
 			}
-			await goto(data.next);
+			await goto(data.next, { invalidateAll: true });
 		} catch (e) {
 			err = formatError(e);
 		} finally {
@@ -95,7 +95,7 @@
 				body: JSON.stringify(body)
 			});
 			totpCode = '';
-			await goto(data.next);
+			await goto(data.next, { invalidateAll: true });
 		} catch (e) {
 			err = formatError(e);
 		} finally {

@@ -28,7 +28,7 @@
 			onclick={() => (value = option.value)}
 			class="min-h-[44px] rounded-2xl border px-3.5 py-2.5 text-left transition {active
 				? 'border-primary bg-elevated ring-2 ring-primary'
-				: 'border-border bg-card hover:bg-elevated'}"
+				: 'border-[var(--control-border)] bg-card hover:bg-elevated'}"
 		>
 			<div class="text-sm font-semibold text-foreground">{option.label}</div>
 			{#if option.description}

@@ -11,6 +11,9 @@ const config = {
 		paths: {
 			base: '/opsku'
 		},
+		serviceWorker: {
+			register: false
+		},
 		csrf: {
 			trustedOrigins: []
 		},
@@ -23,6 +26,8 @@ const config = {
 				'img-src': ['self', 'data:'],
 				'font-src': ['self', 'data:'],
 				'connect-src': ['self'],
+				'worker-src': ['self'],
+				'manifest-src': ['self'],
 				'object-src': ['none'],
 				'base-uri': ['self'],
 				'frame-ancestors': ['none'],

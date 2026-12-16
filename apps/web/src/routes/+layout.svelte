@@ -2,7 +2,6 @@
 	import '../app.css';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
 	import {
 		LayoutDashboard,
 		Server,
@@ -19,36 +18,77 @@
 		Database,
 		Globe,
 		ShieldCheck,
-		Bell
+		Bell,
+		Search
 	} from '@lucide/svelte';
 	import { api, setCsrfToken } from '$lib/api';
 	import { theme } from '$lib/theme.svelte';
+	import { pwa } from '$lib/pwa.svelte';
 	import OpsKuMark from '$lib/components/OpsKuMark.svelte';
+	import PwaStatusBanner from '$lib/PwaStatusBanner.svelte';
+	import CommandPalette from '$lib/CommandPalette.svelte';
 
 	let { data, children } = $props();
 	let drawerOpen = $state(false);
 	let loggingOut = $state(false);
+	let cmdkOpen = $state(false);
+	let cmdkReturnFocusEl: HTMLElement | null = null;
 
 	let pathname: string = $derived(page.url.pathname);
 	let isAuthRoute = $derived(
 		pathname === '/opsku/login' || pathname === '/opsku/offline'
 	);
 	let isAdmin = $derived(data.user?.role === 'admin');
+	let userRole = $derived(data.user?.role ?? 'viewer');
 
-	let navItems = $derived([
-		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true, bottom: true },
-		{ href: '/opsku/servers', label: 'Servers', icon: Server, show: true, bottom: true },
-		{ href: '/opsku/projects', label: 'Projects', icon: FolderGit2, show: true, bottom: false },
-		{ href: '/opsku/databases', label: 'Databases', icon: Database, show: true, bottom: false },
-		{ href: '/opsku/domains', label: 'Domains', icon: Globe, show: true, bottom: false },
-		{ href: '/opsku/firewall', label: 'Firewall', icon: ShieldCheck, show: true, bottom: false },
-		{ href: '/opsku/alerts', label: 'Alerts', icon: Bell, show: isAdmin, bottom: false },
-		{ href: '/opsku/lint', label: 'Linter', icon: FileCheck2, show: true, bottom: true },
-		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true, bottom: true },
-		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin, bottom: false },
-		{ href: '/opsku/akun', label: 'Akun', icon: UserCheck, show: true, bottom: true }
-	].filter((item) => item.show));
-	let bottomNavItems = $derived(navItems.filter((item) => item.bottom));
+	let navGroups = $derived(
+		[
+			{
+				group: 'Overview',
+				items: [
+					{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true }
+				]
+			},
+			{
+				group: 'Compute',
+				items: [{ href: '/opsku/servers', label: 'Servers', icon: Server, show: true }]
+			},
+			{
+				group: 'PaaS',
+				items: [
+					{ href: '/opsku/projects', label: 'Projects & Stacks', icon: FolderGit2, show: true },
+					{ href: '/opsku/databases', label: 'Databases', icon: Database, show: true },
+					{ href: '/opsku/domains', label: 'Edge Domains', icon: Globe, show: true }
+				]
+			},
+			{
+				group: 'Security',
+				items: [
+					{ href: '/opsku/lint', label: 'Compose Linter', icon: FileCheck2, show: true },
+					{ href: '/opsku/firewall', label: 'TTL Firewall', icon: ShieldCheck, show: true },
+					{ href: '/opsku/audit', label: 'Audit Logs', icon: ClipboardCheck, show: true }
+				]
+			},
+			{
+				group: 'System',
+				items: [
+					{ href: '/opsku/alerts', label: 'Alerts', icon: Bell, show: isAdmin },
+					{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin },
+					{ href: '/opsku/akun', label: 'Akun', icon: UserCheck, show: true }
+				]
+			}
+		]
+			.map((g) => ({ ...g, items: g.items.filter((i) => i.show) }))
+			.filter((g) => g.items.length > 0)
+	);
+
+	let bottomNavItems = $derived([
+		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+		{ href: '/opsku/servers', label: 'Servers', icon: Server },
+		{ href: '/opsku/projects', label: 'Stacks', icon: FolderGit2 },
+		{ href: '/opsku/firewall', label: 'Firewall', icon: ShieldCheck },
+		{ href: '/opsku/akun', label: 'Akun', icon: UserCheck }
+	]);
 
 	$effect(() => {
 		setCsrfToken(data.csrf ?? null);
@@ -56,6 +96,7 @@
 
 	onMount(() => {
 		theme.init();
+		const stopPwa = pwa.init();
 		const onPreloadError = () => {
 			try {
 				if (!sessionStorage.getItem('opsku_preload_reloaded')) {
@@ -67,8 +108,45 @@
 			}
 		};
 		window.addEventListener('vite:preloadError', onPreloadError);
-		return () => window.removeEventListener('vite:preloadError', onPreloadError);
+		const onPageShow = (e: PageTransitionEvent) => {
+			if (e.persisted && !isAuthRoute) {
+				window.location.reload();
+			}
+		};
+		window.addEventListener('pageshow', onPageShow);
+		return () => {
+			stopPwa();
+			window.removeEventListener('vite:preloadError', onPreloadError);
+			window.removeEventListener('pageshow', onPageShow);
+		};
 	});
+
+	function openCommandPalette() {
+		cmdkReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		cmdkOpen = true;
+	}
+
+	function closeCommandPalette(restoreFocus: boolean) {
+		cmdkOpen = false;
+		if (restoreFocus && cmdkReturnFocusEl) {
+			const target = cmdkReturnFocusEl;
+			cmdkReturnFocusEl = null;
+			queueMicrotask(() => target.focus());
+		} else {
+			cmdkReturnFocusEl = null;
+		}
+	}
+
+	function onWindowKeydown(e: KeyboardEvent) {
+		if (!isAuthRoute && data.user && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+			e.preventDefault();
+			if (cmdkOpen) {
+				closeCommandPalette(true);
+			} else {
+				openCommandPalette();
+			}
+		}
+	}
 
 	async function handleLogout() {
 		if (loggingOut) return;
@@ -81,10 +159,12 @@
 			setCsrfToken(null);
 			loggingOut = false;
 			drawerOpen = false;
-			await goto('/opsku/login');
+			window.location.assign('/opsku/login');
 		}
 	}
 </script>
+
+<svelte:window onkeydown={onWindowKeydown} />
 
 {#if isAuthRoute || !data.user}
 	<div class="min-h-dvh bg-background text-foreground">
@@ -94,9 +174,9 @@
 	<div class="min-h-dvh bg-background text-foreground lg:grid lg:grid-cols-[264px_minmax(0,1fr)]">
 		<!-- Desktop Sidebar -->
 		<aside
-			class="hidden border-r border-border bg-card p-5 lg:sticky lg:top-0 lg:flex lg:h-dvh lg:flex-col lg:justify-between"
+			class="hidden border-r border-border bg-card p-5 lg:sticky lg:top-0 lg:flex lg:h-dvh lg:flex-col lg:justify-between lg:overflow-y-auto"
 		>
-			<div class="space-y-6">
+			<div class="space-y-5">
 				<a href="/opsku/dashboard" class="clay-brand-pill flex items-center gap-3 px-3.5 py-2.5">
 					<OpsKuMark size={20} />
 					<div class="leading-tight">
@@ -105,22 +185,26 @@
 					</div>
 				</a>
 
-				<nav aria-label="Navigasi utama" class="space-y-1.5">
-					<div class="px-2 pb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-						Menu
-					</div>
-					{#each navItems as item (item.href)}
-						{@const active = pathname === item.href || pathname.startsWith(`${item.href}/`)}
-						{@const Icon = item.icon}
-						<a
-							href={item.href}
-							class="flex min-h-[44px] items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-semibold transition {active
-								? 'bg-elevated text-primary ring-2 ring-primary'
-								: 'text-foreground hover:bg-elevated'}"
-						>
-							<Icon size={18} />
-							<span>{item.label}</span>
-						</a>
+				<nav aria-label="Navigasi utama" class="space-y-4">
+					{#each navGroups as group (group.group)}
+						<div class="space-y-1">
+							<div class="px-2 pb-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+								{group.group}
+							</div>
+							{#each group.items as item (item.href)}
+								{@const active = pathname === item.href || pathname.startsWith(`${item.href}/`)}
+								{@const Icon = item.icon}
+								<a
+									href={item.href}
+									class="flex min-h-[44px] items-center gap-3 rounded-2xl px-3.5 py-2 text-sm font-semibold transition {active
+										? 'bg-elevated text-primary ring-2 ring-primary'
+										: 'text-foreground hover:bg-elevated'}"
+								>
+									<Icon size={18} />
+									<span>{item.label}</span>
+								</a>
+							{/each}
+						</div>
 					{/each}
 				</nav>
 			</div>
@@ -179,6 +263,19 @@
 				<div class="flex items-center gap-2">
 					<button
 						type="button"
+						data-testid="cmdk-trigger"
+						class="clay-button-secondary !min-h-[44px] px-3 text-sm"
+						aria-label="Buka pencarian cepat (Ctrl+K)"
+						onclick={openCommandPalette}
+					>
+						<Search size={16} />
+						<span class="hidden sm:inline">Cari</span>
+						<kbd class="hidden rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground md:inline">
+							Cmd+K
+						</kbd>
+					</button>
+					<button
+						type="button"
 						class="clay-button-secondary !min-h-[44px] !min-w-[44px] !p-0"
 						aria-label={theme.isDark ? 'Beralih ke tema terang' : 'Beralih ke tema gelap'}
 						onclick={() => theme.toggle()}
@@ -201,22 +298,31 @@
 				</div>
 			</header>
 
+			<PwaStatusBanner />
+
 			{#if drawerOpen}
 				<div class="border-b border-border bg-card px-4 py-3 lg:hidden">
-					<nav aria-label="Navigasi seluler" class="space-y-1.5">
-						{#each navItems as item (item.href)}
-							{@const active = pathname === item.href || pathname.startsWith(`${item.href}/`)}
-							{@const Icon = item.icon}
-							<a
-								href={item.href}
-								onclick={() => (drawerOpen = false)}
-								class="flex min-h-[44px] items-center gap-3 rounded-2xl px-3.5 py-2 text-sm font-semibold {active
-									? 'bg-elevated text-primary ring-2 ring-primary'
-									: 'text-foreground'}"
-							>
-								<Icon size={18} />
-								<span>{item.label}</span>
-							</a>
+					<nav aria-label="Navigasi seluler" class="space-y-3">
+						{#each navGroups as group (group.group)}
+							<div class="space-y-1">
+								<div class="px-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+									{group.group}
+								</div>
+								{#each group.items as item (item.href)}
+									{@const active = pathname === item.href || pathname.startsWith(`${item.href}/`)}
+									{@const Icon = item.icon}
+									<a
+										href={item.href}
+										onclick={() => (drawerOpen = false)}
+										class="flex min-h-[44px] items-center gap-3 rounded-2xl px-3.5 py-2 text-sm font-semibold {active
+											? 'bg-elevated text-primary ring-2 ring-primary'
+											: 'text-foreground'}"
+									>
+										<Icon size={18} />
+										<span>{item.label}</span>
+									</a>
+								{/each}
+							</div>
 						{/each}
 						<button
 							type="button"
@@ -256,4 +362,6 @@
 			{/each}
 		</nav>
 	</div>
+
+	<CommandPalette bind:open={cmdkOpen} role={userRole} onClose={closeCommandPalette} />
 {/if}

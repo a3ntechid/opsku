@@ -1,0 +1,32 @@
+{
+	"name": "OpsKu Control Plane",
+	"short_name": "OpsKu",
+	"description": "Konsol kendali armada server, deployment stack, database terkelola, dan keamanan infrastruktur Busyra.",
+	"id": "/opsku/dashboard",
+	"start_url": "/opsku/dashboard",
+	"scope": "/opsku/",
+	"display": "standalone",
+	"background_color": "#FFFBF4",
+	"theme_color": "#FFFBF4",
+	"lang": "id",
+	"icons": [
+		{
+			"src": "/opsku/icon-192.png",
+			"sizes": "192x192",
+			"type": "image/png",
+			"purpose": "any maskable"
+		},
+		{
+			"src": "/opsku/icon-512.png",
+			"sizes": "512x512",
+			"type": "image/png",
+			"purpose": "any maskable"
+		},
+		{
+			"src": "/opsku/favicon.svg",
+			"sizes": "any",
+			"type": "image/svg+xml",
+			"purpose": "any"
+		}
+	]
+}

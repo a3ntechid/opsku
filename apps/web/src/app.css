@@ -12,6 +12,7 @@
 	--foreground: #1E2438;
 	--muted-foreground: #586277;
 	--border: #DCE0D7;
+	--control-border: #768195;
 	--primary: #0369A1;
 	--btn-primary-fg: #FFFFFF;
 	--btn-primary-bg: linear-gradient(#0369A1, #075985);
@@ -37,6 +38,7 @@
 	--foreground: #F8FAFC;
 	--muted-foreground: #A3B1C3;
 	--border: #364456;
+	--control-border: #6B7C93;
 	--primary: #38BDF8;
 	--btn-primary-fg: #041E2E;
 	--btn-primary-bg: linear-gradient(#7DD3FC, #38BDF8);
@@ -132,7 +134,8 @@
 		padding: 0.625rem 1.125rem;
 		border-radius: 16px;
 		border: 1px solid var(--btn-primary-depth);
-		background: var(--btn-primary-bg);
+		background-color: var(--primary);
+		background-image: var(--btn-primary-bg);
 		color: var(--btn-primary-fg);
 		font-weight: 600;
 		font-size: 0.9375rem;
@@ -164,7 +167,7 @@
 		min-height: 44px;
 		padding: 0.625rem 1rem;
 		border-radius: 16px;
-		border: 1px solid var(--border);
+		border: 1px solid var(--control-border);
 		background: var(--elevated);
 		color: var(--foreground);
 		font-weight: 600;
@@ -217,7 +220,7 @@
 		min-height: 44px;
 		padding: 0.625rem 0.875rem;
 		border-radius: 14px;
-		border: 1px solid var(--border);
+		border: 1px solid var(--control-border);
 		background: var(--card);
 		color: var(--foreground);
 		font-size: 0.9375rem;

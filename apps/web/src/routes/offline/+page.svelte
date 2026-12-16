@@ -20,9 +20,14 @@
 		<p class="text-sm text-muted-foreground">
 			Halaman privat tidak disimpan di perangkat. Hubungkan kembali jaringan lalu muat ulang halaman.
 		</p>
-		<button type="button" class="clay-button-primary w-full" onclick={() => window.location.reload()}>
-			<RefreshCw size={16} />
-			<span>Muat Ulang</span>
-		</button>
+		<div class="flex flex-col gap-2.5 sm:flex-row">
+			<button type="button" class="clay-button-primary flex-1" onclick={() => window.location.reload()}>
+				<RefreshCw size={16} />
+				<span>Muat Ulang</span>
+			</button>
+			<a href="/opsku/dashboard" class="clay-button-secondary flex-1">
+				<span>Ke Dashboard</span>
+			</a>
+		</div>
 	</main>
 </div>

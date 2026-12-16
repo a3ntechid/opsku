@@ -8,6 +8,8 @@ const PUBLIC_EXACT = new Set([
 	`${BASE}/offline`,
 	`${BASE}/manifest.webmanifest`,
 	`${BASE}/service-worker.js`,
+	`${BASE}/icon-192.png`,
+	`${BASE}/icon-512.png`,
 	`${BASE}/favicon.svg`,
 	`${BASE}/favicon.png`
 ]);

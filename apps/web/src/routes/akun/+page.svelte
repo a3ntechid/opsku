@@ -1,7 +1,18 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { ShieldCheck, KeyRound, Copy, Trash2, Check, Plus } from '@lucide/svelte';
+	import {
+		ShieldCheck,
+		KeyRound,
+		Copy,
+		Trash2,
+		Check,
+		Plus,
+		Download,
+		Smartphone,
+		RefreshCw
+	} from '@lucide/svelte';
 	import { api, ApiError, setCsrfToken, type ApiKeySummary, type AuthMeResponse, type AuthStatusResponse } from '$lib/api';
+	import { pwa } from '$lib/pwa.svelte';
 	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
 	import StepUpModal from '$lib/components/StepUpModal.svelte';
 
@@ -524,7 +535,7 @@
 							onclick={() => toggleScope(sc)}
 							class="min-h-[44px] rounded-2xl border px-3.5 py-1.5 font-mono text-xs font-semibold transition {active
 								? 'border-primary bg-card text-primary ring-2 ring-primary'
-								: 'border-border bg-card text-muted-foreground hover:text-foreground'}"
+								: 'border-[var(--control-border)] bg-card text-muted-foreground hover:text-foreground'}"
 						>
 							{sc}
 						</button>
@@ -585,6 +596,56 @@
 				{/each}
 			</div>
 		{/if}
+	</section>
+
+	<!-- PWA Install & Offline Status -->
+	<section class="clay-card space-y-4 p-5 sm:p-6">
+		<div class="flex flex-wrap items-center justify-between gap-3">
+			<div class="flex items-center gap-2.5">
+				<Smartphone size={20} class="text-primary" />
+				<h2 class="font-display text-lg font-bold text-foreground">Aplikasi Web (PWA)</h2>
+			</div>
+			<span class="rounded-full px-3 py-1 text-xs font-semibold uppercase {pwa.offline ? 'status-warn' : 'status-ok'}">
+				{pwa.offline ? 'Offline' : 'Online'}
+			</span>
+		</div>
+		<p class="text-sm text-muted-foreground">
+			OpsKu terdaftar secara ketat hanya di cakupan <code class="font-mono text-foreground">/opsku/</code> tanpa menyimpan halaman privat atau API ke perangkat.
+		</p>
+		<dl class="grid gap-3 sm:grid-cols-3">
+			<div class="clay-card-elevated p-3.5">
+				<dt class="text-xs font-semibold uppercase text-muted-foreground">Service Worker</dt>
+				<dd class="mt-1 font-mono text-xs font-bold text-foreground">
+					{pwa.registered ? (pwa.scope ?? '/opsku/') : pwa.supported ? 'Menyiapkan...' : 'Tidak didukung'}
+				</dd>
+			</div>
+			<div class="clay-card-elevated p-3.5">
+				<dt class="text-xs font-semibold uppercase text-muted-foreground">Mode Tampilan</dt>
+				<dd class="mt-1 text-sm font-semibold text-foreground">
+					{pwa.installed ? 'Terpasang (Standalone)' : 'Browser Web'}
+				</dd>
+			</div>
+			<div class="clay-card-elevated p-3.5">
+				<dt class="text-xs font-semibold uppercase text-muted-foreground">Pembaruan</dt>
+				<dd class="mt-1 text-sm font-semibold text-foreground">
+					{pwa.updateAvailable ? 'Versi baru siap' : 'Mutakhir'}
+				</dd>
+			</div>
+		</dl>
+		<div class="flex flex-wrap gap-2">
+			{#if pwa.installPromptReady && !pwa.installed}
+				<button type="button" class="clay-button-primary" onclick={() => pwa.promptInstall()}>
+					<Download size={16} />
+					<span>Pasang Aplikasi OpsKu</span>
+				</button>
+			{/if}
+			{#if pwa.updateAvailable}
+				<button type="button" class="clay-button-secondary" disabled={pwa.updating} onclick={() => pwa.applyUpdate()}>
+					<RefreshCw size={16} class={pwa.updating ? 'animate-spin' : ''} />
+					<span>{pwa.updating ? 'Memuat...' : 'Aktifkan Pembaruan'}</span>
+				</button>
+			{/if}
+		</div>
 	</section>
 </div>
 
