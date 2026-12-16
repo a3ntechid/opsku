@@ -273,3 +273,101 @@ export interface UserSummary {
 	totp_enabled: boolean;
 	created_at: number;
 }
+
+export interface ProjectEnvironmentSummary {
+	id: string;
+	project_id: string;
+	name: 'dev' | 'staging' | 'prod' | string;
+	stack_count: number;
+	created_at: number;
+}
+
+export interface ProjectSummary {
+	id: string;
+	slug: string;
+	name: string;
+	description: string;
+	created_by: string;
+	created_at: number;
+	updated_at: number;
+	environments: ProjectEnvironmentSummary[];
+}
+
+export interface StackRevisionSummary {
+	id: string;
+	revision_no: number;
+	source_type: 'compose_inline' | 'git_repo' | 'ghcr_image' | string;
+	commit_sha: string | null;
+	image_digest: string | null;
+	manifest_hash: string;
+	env_version: number;
+	source_timestamp: number | null;
+	created_by: string;
+	created_at: number;
+}
+
+export interface StackDeploymentSummary {
+	id: string;
+	revision_id: string;
+	job_id: string | null;
+	request_id: string | null;
+	trigger_type: string;
+	actor: string;
+	status: string;
+	created_at: number;
+	finished_at: number | null;
+}
+
+export interface StackSummary {
+	id: string;
+	project_id: string;
+	environment_id: string;
+	node_id: string;
+	node_name: string | null;
+	project_name: string | null;
+	name: string;
+	env: 'dev' | 'staging' | 'prod' | string;
+	source_type: 'compose_inline' | 'git_repo' | 'ghcr_image' | string;
+	approved_workspace: string | null;
+	compose_path: string | null;
+	has_compose_inline: boolean;
+	compose_inline: string | null;
+	git_repo_id: number | null;
+	git_repo_url: string | null;
+	git_branch: string | null;
+	has_git_token: boolean;
+	image_ref: string | null;
+	ghcr_owner_id: number | null;
+	ghcr_owner: string | null;
+	ghcr_package: string | null;
+	ghcr_tag: string | null;
+	has_registry_auth: boolean;
+	env_keys: string[];
+	env_var_count: number;
+	env_version: number;
+	webhook_key_version: number;
+	webhook_url: string;
+	auto_deploy: boolean;
+	healthcheck_url: string | null;
+	revision: number;
+	last_good_revision_id: string | null;
+	last_good_commit_sha: string | null;
+	last_good_digest: string | null;
+	status: string;
+	created_by: string;
+	created_at: number;
+	updated_at: number;
+	webhook_secret?: string;
+}
+
+export interface StackDetailResponse extends StackSummary {
+	revisions: StackRevisionSummary[];
+	deployments: StackDeploymentSummary[];
+}
+
+export interface RotateWebhookResponse {
+	stack_id: string;
+	webhook_key_version: number;
+	webhook_secret: string;
+	webhook_url: string;
+}

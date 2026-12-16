@@ -6,8 +6,10 @@ pub mod crypto;
 pub mod fleet;
 pub mod jobs;
 pub mod policy;
+pub mod projects;
 pub mod sso;
 pub mod web;
+pub mod webhooks;
 
 use axum::{
     Json, Router,
@@ -88,6 +90,16 @@ impl AppState {
         self.crypto = Some(Arc::new(crypto::CryptoKey::from_secret("v1", signing_key)?));
         self.sso = sso.map(Arc::new);
         Ok(self)
+    }
+
+    pub(crate) fn crypto_key(&self) -> Result<&crypto::CryptoKey, approvals::PolicyError> {
+        self.crypto.as_deref().ok_or_else(|| {
+            approvals::PolicyError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CRYPTO_UNCONFIGURED",
+                "encryption key is not configured on Core",
+            )
+        })
     }
 }
 
@@ -397,22 +409,24 @@ async fn api_not_found() -> Response {
     res
 }
 
+fn v1_core_routes(state: &AppState) -> Router {
+    approvals::routes(state.clone())
+        .merge(jobs::routes(state.clone()))
+        .merge(projects::routes(state.clone()))
+        .merge(webhooks::routes(state.clone()))
+}
+
 pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {
     let trimmed = cfg.base_path.trim().trim_matches('/');
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
-        .nest(
-            "/api/v1",
-            approvals::routes(state.clone()).merge(jobs::routes(state.clone())),
-        )
+        .nest("/api/v1", v1_core_routes(&state))
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
         .nest(
             "/opsku/api/v1",
-            accounts::routes(state.clone())
-                .merge(approvals::routes(state.clone()))
-                .merge(jobs::routes(state.clone())),
+            accounts::routes(state.clone()).merge(v1_core_routes(&state)),
         )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/api", any(api_not_found))
@@ -443,17 +457,12 @@ pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
     let mut router = Router::new()
         .route("/", get(index_ui))
         .merge(core_api_routes(state.clone()))
-        .nest(
-            "/api/v1",
-            approvals::routes(state.clone()).merge(jobs::routes(state.clone())),
-        )
+        .nest("/api/v1", v1_core_routes(&state))
         .nest("/opsku/api/v1/auth/busyra", sso::routes(state.clone()))
         .nest("/opsku/api/v1/auth", auth::routes(state.clone()))
         .nest(
             "/opsku/api/v1",
-            accounts::routes(state.clone())
-                .merge(approvals::routes(state.clone()))
-                .merge(jobs::routes(state.clone())),
+            accounts::routes(state.clone()).merge(v1_core_routes(&state)),
         )
         .nest("/opsku", core_api_routes(state.clone()))
         .route("/opsku", get(index_ui))

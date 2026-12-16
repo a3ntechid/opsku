@@ -12,6 +12,8 @@ pub enum TargetKind {
     Operations,
     Secret,
     UserManagement,
+    Project,
+    Stack,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,11 @@ pub enum Action {
     ReadOperations,
     RevealSecret,
     ManageUsers,
+    ReadProjects,
+    WriteProject,
+    ReadStacks,
+    WriteStack,
+    RotateWebhook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,5 +398,60 @@ pub fn authorize(
                 Err(AuthError::Forbidden)
             }
         }
+        Action::ReadProjects | Action::ReadStacks => authorize_read(ctx, &["read"]),
+        Action::WriteProject => authorize_project_write(ctx, target),
+        Action::WriteStack => authorize_stack_write(ctx, target),
+        Action::RotateWebhook => authorize_webhook_rotate(ctx, target),
+    }
+}
+
+fn authorize_project_write(ctx: &AuthContext, target: &Target) -> Result<Decision, AuthError> {
+    if target.env.as_deref() == Some("prod") {
+        return authorize_admin_only(ctx);
+    }
+    authorize_non_prod_write(ctx)
+}
+
+fn authorize_stack_write(ctx: &AuthContext, target: &Target) -> Result<Decision, AuthError> {
+    let env = resolve_env(target)?;
+    if is_prod_env(env) {
+        return authorize_admin_only(ctx);
+    }
+    authorize_non_prod_write(ctx)
+}
+
+fn authorize_webhook_rotate(ctx: &AuthContext, target: &Target) -> Result<Decision, AuthError> {
+    let env = resolve_env(target)?;
+    let allowed = match ctx.kind {
+        AuthKind::System => true,
+        AuthKind::Session if is_prod_env(env) => ctx.role == "admin",
+        AuthKind::Session => role_rank(&ctx.role) >= 2,
+        AuthKind::ApiKey => false,
+    };
+    if allowed {
+        Ok(Decision::Allow)
+    } else {
+        Err(AuthError::Forbidden)
+    }
+}
+
+fn authorize_admin_only(ctx: &AuthContext) -> Result<Decision, AuthError> {
+    match ctx.kind {
+        AuthKind::System => Ok(Decision::Allow),
+        AuthKind::Session if ctx.role == "admin" => Ok(Decision::Allow),
+        _ => Err(AuthError::Forbidden),
+    }
+}
+
+fn authorize_non_prod_write(ctx: &AuthContext) -> Result<Decision, AuthError> {
+    let allowed = match ctx.kind {
+        AuthKind::System => true,
+        AuthKind::Session => role_rank(&ctx.role) >= 2,
+        AuthKind::ApiKey => role_rank(&ctx.role) >= 2 && has_any_scope(ctx, &["write"]),
+    };
+    if allowed {
+        Ok(Decision::Allow)
+    } else {
+        Err(AuthError::Forbidden)
     }
 }

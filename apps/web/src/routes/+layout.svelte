@@ -14,7 +14,8 @@
 		Sun,
 		Moon,
 		Menu,
-		X
+		X,
+		FolderGit2
 	} from '@lucide/svelte';
 	import { api, setCsrfToken } from '$lib/api';
 	import { theme } from '$lib/theme.svelte';
@@ -33,6 +34,7 @@
 	let navItems = $derived([
 		{ href: '/opsku/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true, bottom: true },
 		{ href: '/opsku/servers', label: 'Servers', icon: Server, show: true, bottom: true },
+		{ href: '/opsku/projects', label: 'Projects', icon: FolderGit2, show: true, bottom: false },
 		{ href: '/opsku/lint', label: 'Linter', icon: FileCheck2, show: true, bottom: true },
 		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true, bottom: true },
 		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin, bottom: false },

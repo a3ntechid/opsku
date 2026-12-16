@@ -910,6 +910,7 @@ async fn real_web_subpath_e2e() {
     for (path, expected_text) in [
         ("/opsku/dashboard", "Ringkasan Armada"),
         ("/opsku/servers", "Kelola node armada"),
+        ("/opsku/projects", "Proyek &amp; Stack"),
         ("/opsku/lint", "Compose Security Linter"),
         ("/opsku/akun", "Autentikasi Dua Faktor"),
         ("/opsku/settings", "Daftar Pengguna"),

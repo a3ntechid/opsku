@@ -5,6 +5,7 @@ const PROTECTED_PREFIXES = [
 	'/opsku/lint',
 	'/opsku/servers',
 	'/opsku/projects',
+	'/opsku/stacks',
 	'/opsku/databases',
 	'/opsku/domains',
 	'/opsku/firewall',

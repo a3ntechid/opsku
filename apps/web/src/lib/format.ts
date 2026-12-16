@@ -84,6 +84,11 @@ export function formatUnixTime(ts: number): string {
 	});
 }
 
+export function formatUnixDateTime(ts: number | null | undefined): string {
+	if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '—';
+	return new Date(ts * 1000).toLocaleString('id-ID');
+}
+
 export function nodeStatusMeta(
 	status: string,
 	revokedAt?: number | null
