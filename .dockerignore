@@ -1,0 +1,9 @@
+target
+apps/web/node_modules
+apps/web/.svelte-kit
+apps/web/build
+.git
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
