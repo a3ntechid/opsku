@@ -18,7 +18,8 @@
 		FolderGit2,
 		Database,
 		Globe,
-		ShieldCheck
+		ShieldCheck,
+		Bell
 	} from '@lucide/svelte';
 	import { api, setCsrfToken } from '$lib/api';
 	import { theme } from '$lib/theme.svelte';
@@ -41,6 +42,7 @@
 		{ href: '/opsku/databases', label: 'Databases', icon: Database, show: true, bottom: false },
 		{ href: '/opsku/domains', label: 'Domains', icon: Globe, show: true, bottom: false },
 		{ href: '/opsku/firewall', label: 'Firewall', icon: ShieldCheck, show: true, bottom: false },
+		{ href: '/opsku/alerts', label: 'Alerts', icon: Bell, show: isAdmin, bottom: false },
 		{ href: '/opsku/lint', label: 'Linter', icon: FileCheck2, show: true, bottom: true },
 		{ href: '/opsku/audit', label: 'Audit', icon: ClipboardCheck, show: true, bottom: true },
 		{ href: '/opsku/settings', label: 'Pengaturan', icon: Settings, show: isAdmin, bottom: false },

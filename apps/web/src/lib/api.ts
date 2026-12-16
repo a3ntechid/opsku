@@ -564,3 +564,98 @@ export interface FirewallRulesResponse {
 	quick_allow_available: boolean;
 	quick_allow_reason: string | null;
 }
+
+export interface AlertRuleSummary {
+	id: string;
+	name: string;
+	kind: 'offline' | 'high_cpu' | 'high_mem' | 'high_disk' | 'failed_deploy' | 'failed_backup' | string;
+	node_id: string | null;
+	node_name: string | null;
+	threshold: number | null;
+	channel: 'webhook' | 'telegram' | string;
+	destination_hint: string;
+	cooldown_secs: number;
+	enabled: boolean;
+	created_by: string;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface AlertEventSummary {
+	id: string;
+	rule_id: string;
+	rule_name: string;
+	node_id: string | null;
+	node_name: string | null;
+	kind: string;
+	channel: string;
+	dedup_key: string;
+	summary: string;
+	payload: Record<string, unknown>;
+	delivery_status: 'pending' | 'sending' | 'sent' | 'failed' | string;
+	attempts: number;
+	next_retry_at: number | null;
+	sent_at: number | null;
+	last_error: string | null;
+	is_test: boolean;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface AlertTestResult {
+	event_id: string;
+	delivery_status: string;
+	attempts: number;
+	sent_at: number | null;
+	last_error: string | null;
+}
+
+export interface OperationSummary {
+	id: string;
+	node_id: string;
+	actor: string;
+	method: string;
+	idempotency_key: string;
+	dry_run: boolean;
+	approval_id: string | null;
+	status: string;
+	ok: boolean | null;
+	created_at: string;
+	finished_at: string | null;
+}
+
+export interface AuditLogSummary {
+	id: string;
+	actor: string;
+	node_id: string | null;
+	action: string;
+	metadata: Record<string, unknown>;
+	created_at: string;
+}
+
+export interface FleetDeploymentSummary {
+	id: string;
+	stack_id: string;
+	stack_name: string;
+	env: string;
+	node_id: string;
+	node_name: string;
+	revision_id: string;
+	revision_no: number;
+	source_type: string;
+	commit_sha: string | null;
+	image_digest: string | null;
+	job_id: string | null;
+	request_id: string | null;
+	trigger_type: string;
+	actor: string;
+	status: string;
+	step: string | null;
+	last_seq: number;
+	has_gaps: boolean;
+	truncated_before_seq: number | null;
+	error_code: string | null;
+	error_message: string | null;
+	created_at: number;
+	finished_at: number | null;
+}

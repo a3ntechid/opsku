@@ -914,6 +914,7 @@ async fn real_web_subpath_e2e() {
         ("/opsku/databases", "Managed Databases"),
         ("/opsku/domains", "Edge Domains"),
         ("/opsku/firewall", "TTL Firewall Access"),
+        ("/opsku/alerts", "Alerts"),
         ("/opsku/lint", "Compose Security Linter"),
         ("/opsku/akun", "Autentikasi Dua Faktor"),
         ("/opsku/settings", "Daftar Pengguna"),

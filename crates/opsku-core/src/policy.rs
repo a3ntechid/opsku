@@ -17,6 +17,7 @@ pub enum TargetKind {
     Database,
     EdgeDomain,
     FirewallRule,
+    AlertRule,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,8 @@ pub enum Action {
     WriteEdge,
     ReadFirewall,
     WriteFirewall,
+    ReadAlerts,
+    WriteAlerts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +427,8 @@ pub fn authorize(
         Action::ReadEdge | Action::ReadFirewall => authorize_read(ctx, &["read"]),
         Action::WriteEdge => authorize_admin_target(ctx, target),
         Action::WriteFirewall => authorize_admin_target(ctx, target),
+        Action::ReadAlerts => authorize_read(ctx, &["read"]),
+        Action::WriteAlerts => authorize_admin_only(ctx),
     }
 }
 

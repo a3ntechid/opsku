@@ -6,34 +6,18 @@
 		ClipboardList,
 		RefreshCw,
 		CheckCircle2,
-		XCircle
+		XCircle,
+		Bell
 	} from '@lucide/svelte';
-	import { api, ApiError } from '$lib/api';
+	import {
+		api,
+		ApiError,
+		type OperationSummary,
+		type AuditLogSummary
+	} from '$lib/api';
 	import Approval, { type ActionRequestSummary } from '$lib/Approval.svelte';
+	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
 	import StepUpModal from '$lib/components/StepUpModal.svelte';
-
-	interface OperationSummary {
-		id: string;
-		node_id: string;
-		actor: string;
-		method: string;
-		idempotency_key: string;
-		dry_run: boolean;
-		approval_id: string | null;
-		status: string;
-		ok: boolean | null;
-		created_at: string;
-		finished_at: string | null;
-	}
-
-	interface AuditLogSummary {
-		id: string;
-		actor: string;
-		node_id: string | null;
-		action: string;
-		metadata: Record<string, unknown>;
-		created_at: string;
-	}
 
 	let { data } = $props();
 	let isAdmin = $derived(data.user?.role === 'admin');
@@ -43,6 +27,17 @@
 	let loading = $state(true);
 	let errorMsg = $state('');
 	let actionFilter = $state('');
+	let auditNodeFilter = $state('');
+	let opNodeFilter = $state('');
+	let opStatusFilter = $state('');
+
+	const OP_STATUS_OPTIONS = [
+		{ value: '', label: 'Semua Status' },
+		{ value: 'queued', label: 'Queued' },
+		{ value: 'running', label: 'Running' },
+		{ value: 'succeeded', label: 'Berhasil' },
+		{ value: 'failed', label: 'Gagal' }
+	];
 
 	let requests = $state<ActionRequestSummary[]>([]);
 	let operations = $state<OperationSummary[]>([]);
@@ -81,13 +76,17 @@
 		loading = true;
 		errorMsg = '';
 		try {
-			const auditQuery = actionFilter.trim()
-				? `/audit-logs?limit=50&action=${encodeURIComponent(actionFilter.trim())}`
-				: '/audit-logs?limit=50';
+			const auditParams = new URLSearchParams({ limit: '50' });
+			if (actionFilter.trim()) auditParams.set('action', actionFilter.trim());
+			if (auditNodeFilter.trim()) auditParams.set('node_id', auditNodeFilter.trim());
+			const opParams = new URLSearchParams({ limit: '50' });
+			if (opNodeFilter.trim()) opParams.set('node_id', opNodeFilter.trim());
+			if (opStatusFilter.trim()) opParams.set('status', opStatusFilter.trim());
+
 			const [reqRes, opRes, audRes] = await Promise.all([
 				api<{ action_requests: ActionRequestSummary[] }>('/action-requests?limit=50'),
-				api<{ operations: OperationSummary[] }>('/operations?limit=50'),
-				api<{ audit_logs: AuditLogSummary[] }>(auditQuery)
+				api<{ operations: OperationSummary[] }>(`/operations?${opParams.toString()}`),
+				api<{ audit_logs: AuditLogSummary[] }>(`/audit-logs?${auditParams.toString()}`)
 			]);
 			requests = reqRes.action_requests ?? [];
 			operations = opRes.operations ?? [];
@@ -118,10 +117,18 @@
 				Tinjau permintaan aksi produksi, riwayat operasi, dan jejak audit sistem.
 			</p>
 		</div>
-		<button type="button" class="clay-button-secondary" onclick={loadAll} disabled={loading}>
-			<RefreshCw size={16} class={loading ? 'animate-spin' : ''} />
-			<span>Muat Ulang</span>
-		</button>
+		<div class="flex flex-wrap items-center gap-2">
+			{#if isAdmin}
+				<a href="/opsku/alerts" class="clay-button-secondary">
+					<Bell size={16} />
+					<span>Aturan Alert</span>
+				</a>
+			{/if}
+			<button type="button" class="clay-button-secondary" onclick={loadAll} disabled={loading}>
+				<RefreshCw size={16} class={loading ? 'animate-spin' : ''} />
+				<span>Muat Ulang</span>
+			</button>
+		</div>
 	</div>
 
 	<div class="flex flex-wrap gap-2" role="tablist" aria-label="Kategori audit">
@@ -277,6 +284,46 @@
 			</div>
 		{/if}
 	{:else if tab === 'operations'}
+		<div class="clay-card space-y-3 p-4">
+			<ChoiceCards
+				label="Filter Status Operasi"
+				options={OP_STATUS_OPTIONS}
+				bind:value={opStatusFilter}
+				columns="sm:grid-cols-5"
+			/>
+			<form
+				onsubmit={(e) => {
+					e.preventDefault();
+					void loadAll();
+				}}
+				class="flex flex-wrap items-end gap-2"
+			>
+				<label class="min-w-[220px] flex-1 space-y-1">
+					<span class="text-xs font-semibold text-muted-foreground">Filter Node ID</span>
+					<input
+						type="text"
+						class="clay-input font-mono text-sm"
+						bind:value={opNodeFilter}
+						placeholder="UUID node (opsional)"
+					/>
+				</label>
+				<button type="submit" class="clay-button-secondary">Terapkan Filter</button>
+				{#if opNodeFilter || opStatusFilter}
+					<button
+						type="button"
+						class="clay-button-secondary"
+						onclick={() => {
+							opNodeFilter = '';
+							opStatusFilter = '';
+							void loadAll();
+						}}
+					>
+						Reset
+					</button>
+				{/if}
+			</form>
+		</div>
+
 		{#if operations.length === 0}
 			<div class="clay-card p-6 text-center text-sm text-muted-foreground">
 				Belum ada riwayat operasi tercatat.
@@ -323,7 +370,7 @@
 			}}
 			class="flex flex-wrap items-end gap-2"
 		>
-			<label class="min-w-[220px] flex-1 space-y-1">
+			<label class="min-w-[200px] flex-1 space-y-1">
 				<span class="text-xs font-semibold text-muted-foreground">Filter Aksi</span>
 				<input
 					type="text"
@@ -332,7 +379,29 @@
 					placeholder="Contoh: approval.issue"
 				/>
 			</label>
+			<label class="min-w-[200px] flex-1 space-y-1">
+				<span class="text-xs font-semibold text-muted-foreground">Filter Node ID</span>
+				<input
+					type="text"
+					class="clay-input font-mono text-sm"
+					bind:value={auditNodeFilter}
+					placeholder="UUID node (opsional)"
+				/>
+			</label>
 			<button type="submit" class="clay-button-secondary">Terapkan Filter</button>
+			{#if actionFilter || auditNodeFilter}
+				<button
+					type="button"
+					class="clay-button-secondary"
+					onclick={() => {
+						actionFilter = '';
+						auditNodeFilter = '';
+						void loadAll();
+					}}
+				>
+					Reset
+				</button>
+			{/if}
 		</form>
 
 		{#if auditLogs.length === 0}

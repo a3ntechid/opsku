@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod alerts;
 pub mod approvals;
 pub mod auth;
 pub mod backups;
@@ -62,6 +63,7 @@ pub struct AppState {
     trusted_proxy_cidrs: Vec<ipnet::IpNet>,
     crypto: Option<Arc<crypto::CryptoKey>>,
     sso: Option<Arc<config::SsoConfig>>,
+    alert_allowed_hosts: Vec<String>,
 }
 
 impl AppState {
@@ -76,7 +78,13 @@ impl AppState {
             trusted_proxy_cidrs: Vec::new(),
             crypto: None,
             sso: None,
+            alert_allowed_hosts: Vec::new(),
         }
+    }
+
+    pub fn with_alert_allowlist(mut self, hosts: Vec<String>) -> Self {
+        self.alert_allowed_hosts = hosts;
+        self
     }
 
     pub fn with_browser_config(mut self, origin: String, proxies: Vec<ipnet::IpNet>) -> Self {
@@ -420,6 +428,7 @@ fn v1_core_routes(state: &AppState) -> Router {
         .merge(deployments::routes(state.clone()))
         .merge(backups::routes(state.clone()))
         .merge(edge::routes(state.clone()))
+        .merge(alerts::routes(state.clone()))
 }
 
 pub fn build_router_with_config(state: AppState, cfg: &config::CoreConfig) -> Router {
@@ -1678,6 +1687,10 @@ pub fn spawn_backup_scheduler(state: AppState) {
 
 pub fn spawn_edge_firewall_reconciler(state: AppState) {
     edge::spawn_edge_firewall_reconciler(state);
+}
+
+pub fn spawn_alert_worker(state: AppState) {
+    alerts::spawn_alert_worker(state);
 }
 
 async fn enroll_agent(

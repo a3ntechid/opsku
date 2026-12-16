@@ -1,28 +1,72 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { Server, RefreshCw, Activity, ShieldAlert, AlertTriangle, ArrowRight } from '@lucide/svelte';
-	import { api, ApiError, type NodeSummary } from '$lib/api';
+	import {
+		Server,
+		RefreshCw,
+		Activity,
+		ShieldAlert,
+		AlertTriangle,
+		ArrowRight,
+		Bell,
+		Database,
+		Rocket,
+		ShieldCheck
+	} from '@lucide/svelte';
+	import {
+		api,
+		ApiError,
+		type AlertEventSummary,
+		type FirewallRulesResponse,
+		type FleetDeploymentSummary,
+		type ManagedDatabaseSummary,
+		type NodeSummary,
+		type OperationSummary
+	} from '$lib/api';
 	import {
 		formatBps,
 		formatDisk,
 		formatPct,
 		formatRam,
 		formatSeen,
+		formatUnixDateTime,
 		nodeStatusMeta
 	} from '$lib/format';
 
 	let nodes = $state<NodeSummary[]>([]);
+	let recentDeployments = $state<FleetDeploymentSummary[]>([]);
+	let recentOperations = $state<OperationSummary[]>([]);
+	let recentAlertEvents = $state<AlertEventSummary[]>([]);
+	let firewallRules = $state<FirewallRulesResponse['rules']>([]);
+	let databases = $state<ManagedDatabaseSummary[]>([]);
 	let loading = $state(true);
 	let refreshing = $state(false);
 	let err = $state('');
 	let lastUpdated = $state<string | null>(null);
+	let nowSec = $state(Math.floor(Date.now() / 1000));
 	let inflight = false;
 
 	let onlineCount = $derived(nodes.filter((n) => n.status === 'online' && !n.revoked_at).length);
 	let offlineCount = $derived(nodes.filter((n) => n.status !== 'online' || Boolean(n.revoked_at)).length);
 	let staleCount = $derived(nodes.filter((n) => Boolean(n.metrics_stale) && !n.revoked_at).length);
 	let prodCount = $derived(nodes.filter((n) => n.env === 'prod' && !n.revoked_at).length);
+	let failedDeployments = $derived(
+		recentDeployments.filter((d) => d.status === 'failed' || d.status === 'rolled_back')
+	);
+	let expiringRules = $derived(
+		firewallRules.filter(
+			(r) => r.state === 'active' && r.expires_at > nowSec && r.expires_at - nowSec <= 1800
+		)
+	);
+	let troubledDbs = $derived(
+		databases.filter(
+			(d) =>
+				d.status === 'failed' || d.status === 'restore_blocked' || d.status === 'quarantined'
+		)
+	);
+	let failedAlerts = $derived(
+		recentAlertEvents.filter((ev) => ev.delivery_status === 'failed')
+	);
 
 	async function loadNodes(manual = false) {
 		if (inflight) return;
@@ -30,8 +74,39 @@
 		if (manual) refreshing = true;
 		err = '';
 		try {
-			const res = await api<{ nodes: NodeSummary[] }>('/nodes');
-			nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+			const [nodeRes, depRes, opRes, alertRes, fwRes, dbRes] = await Promise.allSettled([
+				api<{ nodes: NodeSummary[] }>('/nodes'),
+				api<{ deployments: FleetDeploymentSummary[] }>('/deployments?limit=8'),
+				api<{ operations: OperationSummary[] }>('/operations?limit=8'),
+				api<{ events: AlertEventSummary[] }>('/alerts/events?limit=8'),
+				api<FirewallRulesResponse>('/firewall/rules'),
+				api<{ databases: ManagedDatabaseSummary[] }>('/databases')
+			]);
+			if (nodeRes.status === 'rejected') {
+				throw nodeRes.reason;
+			}
+			nodes = Array.isArray(nodeRes.value?.nodes) ? nodeRes.value.nodes : [];
+			recentDeployments =
+				depRes.status === 'fulfilled' && Array.isArray(depRes.value?.deployments)
+					? depRes.value.deployments
+					: [];
+			recentOperations =
+				opRes.status === 'fulfilled' && Array.isArray(opRes.value?.operations)
+					? opRes.value.operations
+					: [];
+			recentAlertEvents =
+				alertRes.status === 'fulfilled' && Array.isArray(alertRes.value?.events)
+					? alertRes.value.events
+					: [];
+			firewallRules =
+				fwRes.status === 'fulfilled' && Array.isArray(fwRes.value?.rules)
+					? fwRes.value.rules
+					: [];
+			databases =
+				dbRes.status === 'fulfilled' && Array.isArray(dbRes.value?.databases)
+					? dbRes.value.databases
+					: [];
+			nowSec = Math.floor(Date.now() / 1000);
 			lastUpdated = new Date().toLocaleTimeString('id-ID', {
 				hour: '2-digit',
 				minute: '2-digit',
@@ -109,6 +184,62 @@
 			</div>
 			<a href="/opsku/servers" class="font-semibold underline">Tinjau Armada</a>
 		</div>
+	{/if}
+
+	{#if !loading && (failedDeployments.length > 0 || expiringRules.length > 0 || troubledDbs.length > 0 || failedAlerts.length > 0)}
+		<section class="grid gap-2 sm:grid-cols-2" aria-label="Triase armada">
+			{#if failedDeployments.length > 0}
+				<a
+					href="/opsku/projects"
+					class="status-danger flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm transition hover:opacity-90"
+				>
+					<span class="flex items-center gap-2 font-medium">
+						<Rocket size={16} class="shrink-0" />
+						<span>{failedDeployments.length} deployment gagal / rollback</span>
+					</span>
+					<span class="text-xs font-semibold underline">Tinjau Proyek</span>
+				</a>
+			{/if}
+
+			{#if expiringRules.length > 0}
+				<a
+					href="/opsku/firewall"
+					class="status-warn flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm transition hover:opacity-90"
+				>
+					<span class="flex items-center gap-2 font-medium">
+						<ShieldCheck size={16} class="shrink-0" />
+						<span>{expiringRules.length} lease firewall akan kedaluwarsa (&le;30m)</span>
+					</span>
+					<span class="text-xs font-semibold underline">Buka Firewall</span>
+				</a>
+			{/if}
+
+			{#if troubledDbs.length > 0}
+				<a
+					href="/opsku/databases"
+					class="status-danger flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm transition hover:opacity-90"
+				>
+					<span class="flex items-center gap-2 font-medium">
+						<Database size={16} class="shrink-0" />
+						<span>{troubledDbs.length} database gagal / restore_blocked</span>
+					</span>
+					<span class="text-xs font-semibold underline">Buka Databases</span>
+				</a>
+			{/if}
+
+			{#if failedAlerts.length > 0}
+				<a
+					href="/opsku/alerts"
+					class="status-danger flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm transition hover:opacity-90"
+				>
+					<span class="flex items-center gap-2 font-medium">
+						<Bell size={16} class="shrink-0" />
+						<span>{failedAlerts.length} pengiriman alert gagal (3x coba)</span>
+					</span>
+					<span class="text-xs font-semibold underline">Cek Outbox Alert</span>
+				</a>
+			{/if}
+		</section>
 	{/if}
 
 	<section aria-label="Statistik armada" class="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
@@ -234,5 +365,90 @@
 				{/each}
 			</div>
 		{/if}
+	</section>
+
+	<section class="grid gap-4 lg:grid-cols-2" aria-label="Aktivitas armada terbaru">
+		<div class="clay-card space-y-3 p-5">
+			<div class="flex items-center justify-between gap-2">
+				<h2 class="font-display text-base font-bold text-foreground">Deployment Terbaru</h2>
+				<a href="/opsku/projects" class="text-xs font-semibold text-primary hover:underline">
+					Semua Proyek
+				</a>
+			</div>
+			{#if recentDeployments.length === 0}
+				<p class="text-sm text-muted-foreground">Belum ada riwayat deployment tercatat.</p>
+			{:else}
+				<div class="divide-y divide-border/60">
+					{#each recentDeployments.slice(0, 5) as dep (dep.id)}
+						<div class="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm first:pt-0 last:pb-0">
+							<div class="min-w-0">
+								<div class="flex flex-wrap items-center gap-1.5">
+									<span class="font-semibold text-foreground">{dep.stack_name}</span>
+									<span class="rounded-full bg-elevated px-2 py-0.5 text-[11px] font-mono text-muted-foreground">
+										{dep.env} &middot; r{dep.revision_no}
+									</span>
+								</div>
+								<div class="truncate text-xs text-muted-foreground">
+									{dep.node_name} &middot; {formatUnixDateTime(dep.created_at)}
+									{#if dep.error_message}
+										&middot; <span class="text-danger">{dep.error_message}</span>
+									{/if}
+								</div>
+							</div>
+							<span
+								class="rounded-full px-2.5 py-0.5 text-xs font-semibold {dep.status === 'succeeded' || dep.status === 'running'
+									? 'status-ok'
+									: dep.status === 'failed' || dep.status === 'rolled_back'
+										? 'status-danger'
+										: 'status-warn'}"
+							>
+								{dep.status}
+							</span>
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</div>
+
+		<div class="clay-card space-y-3 p-5">
+			<div class="flex items-center justify-between gap-2">
+				<h2 class="font-display text-base font-bold text-foreground">Operasi Terbaru</h2>
+				<a href="/opsku/audit" class="text-xs font-semibold text-primary hover:underline">
+					Audit &amp; Operasi
+				</a>
+			</div>
+			{#if recentOperations.length === 0}
+				<p class="text-sm text-muted-foreground">Belum ada operasi agent tercatat.</p>
+			{:else}
+				<div class="divide-y divide-border/60">
+					{#each recentOperations.slice(0, 5) as op (op.id)}
+						<div class="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm first:pt-0 last:pb-0">
+							<div class="min-w-0">
+								<div class="flex flex-wrap items-center gap-1.5">
+									<span class="font-mono text-xs font-bold text-foreground">{op.method}</span>
+									{#if op.dry_run}
+										<span class="rounded-full bg-elevated px-2 py-0.5 text-[11px] font-semibold text-muted-foreground">
+											DRY-RUN
+										</span>
+									{/if}
+								</div>
+								<div class="truncate text-xs text-muted-foreground">
+									{op.actor} &middot; node {op.node_id.slice(0, 8)}
+								</div>
+							</div>
+							<span
+								class="rounded-full px-2.5 py-0.5 text-xs font-semibold {op.status === 'succeeded'
+									? 'status-ok'
+									: op.status === 'failed'
+										? 'status-danger'
+										: 'status-warn'}"
+							>
+								{op.status}
+							</span>
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</div>
 	</section>
 </div>
