@@ -1292,7 +1292,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opsku-agent"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "opsku-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "opsku-mcp"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "opsku-protocol",
  "reqwest",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "opsku-protocol"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
