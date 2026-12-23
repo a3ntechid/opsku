@@ -1,6 +1,6 @@
 services:
   opsku-web:
-    image: ghcr.io/busyra-tech/opsku-web:${OPSKU_VERSION:-latest}
+    image: ghcr.io/a3ntechid/opsku-web:${OPSKU_VERSION:-latest}
     container_name: opsku-web
     restart: unless-stopped
     # Intentionally no published host ports: accessible only over private opsku_internal network.
@@ -33,7 +33,7 @@ services:
       start_period: 10s
 
   opsku-core:
-    image: ghcr.io/busyra-tech/opsku-core:${OPSKU_VERSION:-latest}
+    image: ghcr.io/a3ntechid/opsku-core:${OPSKU_VERSION:-latest}
     container_name: opsku-core
     restart: unless-stopped
     ports:

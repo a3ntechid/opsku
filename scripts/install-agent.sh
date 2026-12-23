@@ -20,7 +20,7 @@ if [ "${1:-}" = "--release" ]; then
   TAG="${2:?release tag required (e.g. v0.1.0)}"
   CORE_URL="${3:?core http url required}"
   TOKEN="${4:?enrollment token required}"
-  REPO="${5:-busyra-tech/opsku}"
+  REPO="${5:-a3ntechid/opsku}"
 
   ARCH="$(uname -m)"
   case "$ARCH" in

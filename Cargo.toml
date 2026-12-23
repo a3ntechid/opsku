@@ -11,7 +11,7 @@ members = [
 version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/busyra-tech/opsku"
+repository = "https://github.com/a3ntechid/opsku"
 
 [workspace.dependencies]
 aes-gcm = "0.10"
