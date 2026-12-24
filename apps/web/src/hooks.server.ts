@@ -1,6 +1,5 @@
-import { env } from '$env/dynamic/private';
-import type { Handle } from '@sveltejs/kit';
-import { safeNext } from '$lib/redirect';
+import type { Handle } from '@sveltejs/kit/hooks';
+import { safeNext } from '#lib/redirect';
 
 const BASE = '/opsku';
 const PUBLIC_EXACT = new Set([
@@ -53,7 +52,7 @@ type SessionResult =
 
 async function verifySession(sessionCookieValue: string | undefined): Promise<SessionResult> {
 	if (!sessionCookieValue) return { status: 'unauthorized' };
-	const internalBase = (env.INTERNAL_API_URL || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+	const internalBase = (process.env.INTERNAL_API_URL || 'http://127.0.0.1:8090').replace(/\/+$/, '');
 	try {
 		const res = await fetch(`${internalBase}/opsku/api/v1/auth/me`, {
 			method: 'GET',
@@ -92,14 +91,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	const sessionCookie = event.cookies.get('opsku_session');
 
-	event.locals = {
-		user: null,
-		csrf: null,
-		reauthenticatedAt: null,
-		totpEnabled: false,
-		ssoLinked: false,
-		isPublic: isPublicPath(pathname)
-	};
+	event.locals.user = null;
+	event.locals.csrf = null;
+	event.locals.reauthenticatedAt = null;
+	event.locals.totpEnabled = false;
+	event.locals.ssoLinked = false;
+	event.locals.isPublic = isPublicPath(pathname);
 
 	if (pathname === BASE || pathname === `${BASE}/`) {
 		const verified = await verifySession(sessionCookie);

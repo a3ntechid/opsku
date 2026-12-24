@@ -14,10 +14,10 @@
 		ApiError,
 		type OperationSummary,
 		type AuditLogSummary
-	} from '$lib/api';
-	import Approval, { type ActionRequestSummary } from '$lib/Approval.svelte';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	} from '#lib/api';
+	import Approval, { type ActionRequestSummary } from '#lib/Approval.svelte';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 	let isAdmin = $derived(data.user?.role === 'admin');

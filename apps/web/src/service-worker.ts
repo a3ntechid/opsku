@@ -2,7 +2,8 @@
 /// <reference no-default-lib="true" />
 /// <reference lib="esnext" />
 /// <reference lib="webworker" />
-import { build, files, version } from '$service-worker';
+import { immutable, assets } from '$app/manifest';
+import { version } from '$app/env';
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
 
@@ -11,7 +12,7 @@ const CACHE_PREFIX = 'opsku-pwa-shell-';
 const CACHE_NAME = `${CACHE_PREFIX}${version}`;
 const OFFLINE_URL = `${BASE}/offline`;
 
-const STATIC_ASSETS = [...build, ...files].filter(
+const STATIC_ASSETS = [...immutable, ...assets].map((e) => (e.path.startsWith('/') ? e.path : `/${e.path}`)).filter(
 	(asset) => asset.startsWith(`${BASE}/`) && asset !== `${BASE}/service-worker.js`
 );
 const PRECACHE_URLS = Array.from(new Set([...STATIC_ASSETS, OFFLINE_URL]));

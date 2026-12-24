@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { WifiOff, RefreshCw } from '@lucide/svelte';
-	import OpsKuMark from '$lib/components/OpsKuMark.svelte';
+	import OpsKuMark from '#lib/components/OpsKuMark.svelte';
 </script>
 
 <svelte:head>

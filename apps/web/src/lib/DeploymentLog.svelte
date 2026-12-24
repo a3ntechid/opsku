@@ -6,8 +6,8 @@
 		ApiError,
 		type DeploymentDetailResponse,
 		type DeploymentEventEntry
-	} from '$lib/api';
-	import { formatUnixDateTime } from '$lib/format';
+	} from '#lib/api';
+	import { formatUnixDateTime } from '#lib/format';
 
 	let {
 		open = $bindable(false),

@@ -25,7 +25,7 @@
 		type RpcResponse,
 		type SysSnapshotData,
 		type SystemdUnitSummary
-	} from '$lib/api';
+	} from '#lib/api';
 	import {
 		formatBps,
 		formatDisk,
@@ -34,11 +34,11 @@
 		formatSeen,
 		formatUptime,
 		nodeStatusMeta
-	} from '$lib/format';
-	import Metrics from '$lib/Metrics.svelte';
-	import Terminal from '$lib/Terminal.svelte';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import ProdRequestModal from '$lib/components/ProdRequestModal.svelte';
+	} from '#lib/format';
+	import Metrics from '#lib/Metrics.svelte';
+	import Terminal from '#lib/Terminal.svelte';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import ProdRequestModal from '#lib/components/ProdRequestModal.svelte';
 
 	let { data } = $props();
 

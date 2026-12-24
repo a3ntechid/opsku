@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { AlertTriangle, Cpu, MemoryStick, Network, HardDrive, RefreshCw } from '@lucide/svelte';
-	import { api, ApiError, type NodeMetricPoint, type NodeMetricsResponse } from '$lib/api';
-	import { formatBps, formatPct, formatSeen, formatUnixTime } from '$lib/format';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
+	import { api, ApiError, type NodeMetricPoint, type NodeMetricsResponse } from '#lib/api';
+	import { formatBps, formatPct, formatSeen, formatUnixTime } from '#lib/format';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
 
 	let {
 		nodeId,

@@ -31,12 +31,12 @@
 		type RotateWebhookResponse,
 		type StackDeployActionResponse,
 		type StackDetailResponse
-	} from '$lib/api';
-	import { formatUnixDateTime } from '$lib/format';
-	import StackEditor from '$lib/StackEditor.svelte';
-	import DeploymentLog from '$lib/DeploymentLog.svelte';
-	import Approval, { type ActionRequestSummary } from '$lib/Approval.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	} from '#lib/api';
+	import { formatUnixDateTime } from '#lib/format';
+	import StackEditor from '#lib/StackEditor.svelte';
+	import DeploymentLog from '#lib/DeploymentLog.svelte';
+	import Approval, { type ActionRequestSummary } from '#lib/Approval.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 	let stackId = $derived(page.params.id ?? '');

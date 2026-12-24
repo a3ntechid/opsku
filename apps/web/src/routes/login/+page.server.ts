@@ -1,9 +1,8 @@
-import { env } from '$env/dynamic/private';
 import type { PageServerLoad } from './$types';
-import { safeNext } from '$lib/redirect';
+import { safeNext } from '#lib/redirect';
 
 export const load: PageServerLoad = async ({ url }) => {
-	const internalBase = (env.INTERNAL_API_URL || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+	const internalBase = (process.env.INTERNAL_API_URL || 'http://127.0.0.1:8090').replace(/\/+$/, '');
 	let initialized = true;
 	let ssoEnabled = false;
 	let statusUnavailable = false;

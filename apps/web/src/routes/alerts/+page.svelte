@@ -22,10 +22,10 @@
 		type AlertTestResult,
 		type AuthMeResponse,
 		type NodeSummary
-	} from '$lib/api';
-	import { formatUnixDateTime } from '$lib/format';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	} from '#lib/api';
+	import { formatUnixDateTime } from '#lib/format';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 	let isAdmin = $derived(data.user?.role === 'admin');

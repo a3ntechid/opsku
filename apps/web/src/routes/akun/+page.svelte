@@ -11,10 +11,10 @@
 		Smartphone,
 		RefreshCw
 	} from '@lucide/svelte';
-	import { api, ApiError, setCsrfToken, type ApiKeySummary, type AuthMeResponse, type AuthStatusResponse } from '$lib/api';
-	import { pwa } from '$lib/pwa.svelte';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	import { api, ApiError, setCsrfToken, type ApiKeySummary, type AuthMeResponse, type AuthStatusResponse } from '#lib/api';
+	import { pwa } from '#lib/pwa.svelte';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 

@@ -2,9 +2,9 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { Sun, Moon, ShieldCheck, KeyRound, ArrowRight } from '@lucide/svelte';
-	import { api, ApiError } from '$lib/api';
-	import { theme } from '$lib/theme.svelte';
-	import OpsKuMark from '$lib/components/OpsKuMark.svelte';
+	import { api, ApiError } from '#lib/api';
+	import { theme } from '#lib/theme.svelte';
+	import OpsKuMark from '#lib/components/OpsKuMark.svelte';
 
 	let { data } = $props();
 

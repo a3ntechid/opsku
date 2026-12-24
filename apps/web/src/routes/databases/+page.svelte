@@ -26,9 +26,9 @@
 		type BackupScheduleSummary,
 		type ManagedDatabaseSummary,
 		type NodeSummary
-	} from '$lib/api';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	} from '#lib/api';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 	let role = $derived(data.user?.role ?? 'viewer');

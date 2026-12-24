@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { ShieldAlert, X, CheckCircle2, XCircle } from '@lucide/svelte';
-	import { api, ApiError } from '$lib/api';
+	import { api, ApiError } from '#lib/api';
 
 	export interface ActionRequestSummary {
 		id: string;

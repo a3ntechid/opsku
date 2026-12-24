@@ -21,12 +21,12 @@
 		Bell,
 		Search
 	} from '@lucide/svelte';
-	import { api, setCsrfToken } from '$lib/api';
-	import { theme } from '$lib/theme.svelte';
-	import { pwa } from '$lib/pwa.svelte';
-	import OpsKuMark from '$lib/components/OpsKuMark.svelte';
-	import PwaStatusBanner from '$lib/PwaStatusBanner.svelte';
-	import CommandPalette from '$lib/CommandPalette.svelte';
+	import { api, setCsrfToken } from '#lib/api';
+	import { theme } from '#lib/theme.svelte';
+	import { pwa } from '#lib/pwa.svelte';
+	import OpsKuMark from '#lib/components/OpsKuMark.svelte';
+	import PwaStatusBanner from '#lib/PwaStatusBanner.svelte';
+	import CommandPalette from '#lib/CommandPalette.svelte';
 
 	let { data, children } = $props();
 	let drawerOpen = $state(false);

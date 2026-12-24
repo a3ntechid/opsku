@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { ShieldCheck, CheckCircle2, AlertTriangle, XCircle, Eraser } from '@lucide/svelte';
-	import { api, ApiError, type ComposeLintReport } from '$lib/api';
+	import { api, ApiError, type ComposeLintReport } from '#lib/api';
 
 	let yaml = $state('');
 	let busy = $state(false);

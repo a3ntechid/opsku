@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { WifiOff, Download, RefreshCw, X } from '@lucide/svelte';
-	import { pwa } from '$lib/pwa.svelte';
+	import { pwa } from '#lib/pwa.svelte';
 </script>
 
 {#if pwa.offline || (pwa.updateAvailable && !pwa.updateDismissed) || (pwa.installPromptReady && !pwa.installed && !pwa.installDismissed)}

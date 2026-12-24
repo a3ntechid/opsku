@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { ShieldAlert, X, Send, CheckCircle2 } from '@lucide/svelte';
-	import { api, ApiError } from '$lib/api';
+	import { api, ApiError } from '#lib/api';
 
 	let {
 		open = $bindable(false),

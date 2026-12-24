@@ -24,8 +24,8 @@
 		type ManagedDatabaseSummary,
 		type NodeSummary,
 		type StackSummary
-	} from '$lib/api';
-	import { theme } from '$lib/theme.svelte';
+	} from '#lib/api';
+	import { theme } from '#lib/theme.svelte';
 
 	interface PaletteEntry {
 		id: string;

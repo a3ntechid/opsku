@@ -16,8 +16,8 @@
 		type ComposeLintReport,
 		type StackDetailResponse,
 		type StackSummary
-	} from '$lib/api';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
+	} from '#lib/api';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
 
 	let {
 		stack,

@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Users, UserPlus, MailPlus, ShieldCheck, Copy, Check } from '@lucide/svelte';
-	import { api, ApiError, setCsrfToken, type AuthMeResponse, type UserSummary } from '$lib/api';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
+	import { api, ApiError, setCsrfToken, type AuthMeResponse, type UserSummary } from '#lib/api';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
 
 	let { data } = $props();
 

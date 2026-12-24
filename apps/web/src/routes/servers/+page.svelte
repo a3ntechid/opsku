@@ -13,7 +13,7 @@
 		ArrowRight,
 		ShieldAlert
 	} from '@lucide/svelte';
-	import { api, ApiError, findApprovedGrant, type NodeSummary } from '$lib/api';
+	import { api, ApiError, findApprovedGrant, type NodeSummary } from '#lib/api';
 	import {
 		formatBps,
 		formatDisk,
@@ -21,10 +21,10 @@
 		formatRam,
 		formatSeen,
 		nodeStatusMeta
-	} from '$lib/format';
-	import ChoiceCards from '$lib/components/ChoiceCards.svelte';
-	import StepUpModal from '$lib/components/StepUpModal.svelte';
-	import ProdRequestModal from '$lib/components/ProdRequestModal.svelte';
+	} from '#lib/format';
+	import ChoiceCards from '#lib/components/ChoiceCards.svelte';
+	import StepUpModal from '#lib/components/StepUpModal.svelte';
+	import ProdRequestModal from '#lib/components/ProdRequestModal.svelte';
 
 	let { data } = $props();
 	let isAdmin = $derived(data.user?.role === 'admin');

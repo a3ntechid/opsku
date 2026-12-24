@@ -22,7 +22,7 @@
 		type ManagedDatabaseSummary,
 		type NodeSummary,
 		type OperationSummary
-	} from '$lib/api';
+	} from '#lib/api';
 	import {
 		formatBps,
 		formatDisk,
@@ -31,7 +31,7 @@
 		formatSeen,
 		formatUnixDateTime,
 		nodeStatusMeta
-	} from '$lib/format';
+	} from '#lib/format';
 
 	let nodes = $state<NodeSummary[]>([]);
 	let recentDeployments = $state<FleetDeploymentSummary[]>([]);

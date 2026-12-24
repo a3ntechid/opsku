@@ -1,4 +1,4 @@
-import type { DiskUsage } from '$lib/api';
+import type { DiskUsage } from '#lib/api';
 
 export function formatPct(val: number | null | undefined): string {
 	return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}%` : '—';
