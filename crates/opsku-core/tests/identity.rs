@@ -12,7 +12,7 @@ use std::{net::SocketAddr, path::PathBuf, process::Command};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const EMAIL: &str = "first@example.test";
 const PASSWORD: &str = "synthetic passphrase";
 const MACHINE: &str = "synthetic-machine-for-local-tests";

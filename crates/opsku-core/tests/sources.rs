@@ -23,7 +23,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const ADMIN_TOKEN: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 const SIGNING_KEY: &str = "opsku-sources-test-signing-key-0123456789";
 
@@ -319,7 +319,7 @@ async fn webhook_attribution() {
                         "approved_workspace": "/srv/stacks/busyra-api",
                         "compose_path": "docker-compose.yml",
                         "git_repo_id": 99001122,
-                        "git_repo_url": "https://github.com/busyra-tech/busyra-api",
+                        "git_repo_url": "https://github.com/a3ntechid/busyra-api",
                         "git_branch": "main",
                         "auto_deploy": true
                     })
@@ -546,7 +546,7 @@ async fn ghcr_stale_rejection_and_restart_dedup() {
                         "name": "web-container",
                         "source_type": "ghcr_image",
                         "approved_workspace": "/srv/stacks/web-container",
-                        "image_ref": "ghcr.io/busyra-tech/web:dev",
+                        "image_ref": "ghcr.io/a3ntechid/web:dev",
                         "ghcr_owner_id": 778899,
                         "ghcr_owner": "busyra-tech",
                         "ghcr_package": "web",
@@ -878,7 +878,7 @@ async fn rotation_encryption_lint_and_rbac() {
                         "source_type": "git_repo",
                         "approved_workspace": "/srv/stacks/secure-prod",
                         "git_repo_id": 556677,
-                        "git_repo_url": "https://github.com/busyra-tech/secure-prod",
+                        "git_repo_url": "https://github.com/a3ntechid/secure-prod",
                         "git_branch": "main",
                         "git_token": secret_git_token,
                         "env_vars": { "DATABASE_URL": secret_env_val },

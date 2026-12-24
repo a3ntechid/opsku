@@ -280,7 +280,7 @@
 				Edge Domains &amp; Tunnels
 			</h1>
 			<p class="text-sm text-muted-foreground">
-				Petakan hostname terverifikasi ke stack &amp; port lokal melalui Caddy atau Cloudflare Tunnel (host kontrol busyratech.web.id dicadangkan).
+				Petakan hostname terverifikasi ke stack &amp; port lokal melalui Caddy atau Cloudflare Tunnel (host kontrol a3ntech.id dicadangkan).
 			</p>
 		</div>
 		<div class="flex flex-wrap gap-2">
@@ -468,7 +468,7 @@
 			<div class="status-warn flex items-start gap-2 rounded-2xl px-3.5 py-2.5 text-xs">
 				<Lock size={14} class="mt-0.5 shrink-0" />
 				<span>
-					Domain <code>busyratech.web.id</code> beserta subdomain infrastruktur/docs dicadangkan dan ditolak dengan 403 Forbidden.
+					Domain <code>a3ntech.id</code> beserta subdomain infrastruktur/docs dicadangkan dan ditolak dengan 403 Forbidden.
 				</span>
 			</div>
 

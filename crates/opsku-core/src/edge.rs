@@ -63,7 +63,9 @@ pub fn normalize_edge_hostname(raw: &str) -> Option<String> {
 }
 
 pub fn is_reserved_edge_hostname(norm: &str) -> bool {
-    norm == "busyratech.web.id"
+    norm == "a3ntech.id"
+        || norm.ends_with(".a3ntech.id")
+        || norm == "busyratech.web.id"
         || norm.ends_with(".busyratech.web.id")
         || norm == "localhost"
         || norm.ends_with(".localhost")

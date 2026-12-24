@@ -9,7 +9,7 @@
 
 	const SAMPLE_YAML = `services:
   app:
-    image: ghcr.io/busyra-tech/app:1.0.0
+    image: ghcr.io/a3ntechid/app:1.0.0
     ports:
       - "127.0.0.1:8080:8080"
   db:

@@ -116,8 +116,8 @@
         <a href="#security">Security</a>
       </div>
       <div class="nav-cta">
-        <a class="btn" href="https://github.com/busyra-tech/opsku" target="_blank" rel="noopener">GitHub</a>
-        <a class="btn primary" href="https://busyratech.web.id/opsku">Open Panel</a>
+        <a class="btn" href="https://github.com/a3ntechid/opsku" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn primary" href="https://a3ntech.id/opsku">Open Panel</a>
       </div>
     </div>
   </nav>
@@ -131,8 +131,8 @@
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="#docs">Install Core &amp; Agent</a>
-        <a class="btn" href="https://github.com/busyra-tech/opsku/releases/tag/v0.1.4" target="_blank" rel="noopener">Download Releases (x86_64 / ARM64)</a>
-        <a class="btn" href="https://busyratech.web.id/opsku">Busyra Admin Panel</a>
+        <a class="btn" href="https://github.com/a3ntechid/opsku/releases/tag/v0.1.4" target="_blank" rel="noopener">Download Releases (x86_64 / ARM64)</a>
+        <a class="btn" href="https://a3ntech.id/opsku">Busyra Admin Panel</a>
       </div>
 
       <div class="metrics-strip">
@@ -198,7 +198,7 @@
   <section id="compare">
     <div class="container">
       <h2>What ships in OpsKu</h2>
-      <p class="sub">Implementation details are public in the <a href="https://github.com/busyra-tech/opsku">source repository</a>. This is an early release, not a feature-parity claim against mature fleet tools.</p>
+      <p class="sub">Implementation details are public in the <a href="https://github.com/a3ntechid/opsku">source repository</a>. This is an early release, not a feature-parity claim against mature fleet tools.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -239,7 +239,7 @@
   -v opsku_data:/data \
   -e OPSKU_SIGNING_KEY="$(openssl rand -hex 32)" \
   -e OPSKU_ADMIN_TOKEN="$(openssl rand -hex 24)" \
-  ghcr.io/busyra-tech/opsku-core:0.1.4</pre>
+  ghcr.io/a3ntechid/opsku-core:0.1.4</pre>
         </div>
       </div>
 
@@ -247,8 +247,8 @@
         <p class="sub" style="margin-bottom:8px">Installs <code>opsku-agent</code> as a systemd service (auto-detects <code>x86_64</code> / <code>aarch64</code> and verifies <code>SHA256SUMS.txt</code>). Default capability is <code>observe</code> only.</p>
         <div class="code-wrap">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-          <pre>curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --release v0.1.4 https://busyratech.web.id/opsku &lt;ENROLLMENT_TOKEN&gt;</pre>
+          <pre>curl -fsSL https://github.com/a3ntechid/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh
+sudo bash install-agent.sh --release v0.1.4 https://a3ntech.id/opsku &lt;ENROLLMENT_TOKEN&gt;</pre>
         </div>
         <p class="sub" style="margin:10px 0 6px">To opt into ops, compose deploys, or Web PTY on that VPS, edit <code>/etc/opsku-agent/agent.toml</code> locally and restart <code>opsku-agent.service</code>:</p>
         <div class="code-wrap">
@@ -266,7 +266,7 @@ sudo bash install-agent.sh --release v0.1.4 https://busyratech.web.id/opsku &lt;
     "opsku": {
       "command": "opsku-mcp",
       "env": {
-        "OPSKU_CORE_URL": "https://busyratech.web.id/opsku",
+        "OPSKU_CORE_URL": "https://a3ntech.id/opsku",
         "OPSKU_ADMIN_TOKEN": "YOUR_ADMIN_TOKEN"
       }
     }
@@ -315,7 +315,7 @@ GET/POST /api/v1/backups/schedules   # automated backup schedules (gzip -t + SHA
 
   <footer class="container">
     <span>OpsKu · Busyra Tech Open Source (Apache-2.0)</span>
-    <span><a href="https://github.com/busyra-tech/opsku" target="_blank" rel="noopener">github.com/busyra-tech/opsku</a> · <a href="https://busyratech.web.id/opsku">busyratech.web.id/opsku</a></span>
+    <span><a href="https://github.com/a3ntechid/opsku" target="_blank" rel="noopener">github.com/a3ntechid/opsku</a> · <a href="https://a3ntech.id/opsku">a3ntech.id/opsku</a></span>
   </footer>
 
   <script>

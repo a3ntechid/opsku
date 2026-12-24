@@ -175,8 +175,8 @@
 		const coreUrl =
 			typeof window !== 'undefined'
 				? `${window.location.origin}/opsku`
-				: 'https://busyratech.web.id/opsku';
-		return `curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh\nsudo bash install-agent.sh --release v0.1.4 ${coreUrl} ${token}`;
+				: 'https://a3ntech.id/opsku';
+		return `curl -fsSL https://github.com/a3ntechid/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh\nsudo bash install-agent.sh --release v0.1.4 ${coreUrl} ${token}`;
 	}
 
 	async function copyText(tag: string, text: string) {

@@ -34,7 +34,9 @@ pub fn is_safe_edge_hostname(raw: &str) -> bool {
     if h.is_empty() || h.len() > 253 || !h.contains('.') {
         return false;
     }
-    if h == "busyratech.web.id"
+    if h == "a3ntech.id"
+        || h.ends_with(".a3ntech.id")
+        || h == "busyratech.web.id"
         || h.ends_with(".busyratech.web.id")
         || h == "localhost"
         || h.ends_with(".localhost")

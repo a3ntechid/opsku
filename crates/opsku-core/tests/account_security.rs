@@ -31,7 +31,7 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const SIGNING_KEY: &str = "k9X2pQ7mW4vR8nL1zT6bF3yH5cJ0dS9uA2eM";
 const MACHINE: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 const ADMIN_EMAIL: &str = "admin@example.test";
@@ -869,7 +869,7 @@ async fn sso_disabled_and_config_validation() {
         load(&[
             ("OPSKU_SIGNING_KEY", SIGNING_KEY),
             ("OPSKU_ADMIN_TOKEN", MACHINE),
-            ("OPSKU_BUSYRA_SSO_URL", "https://id.busyratech.web.id"),
+            ("OPSKU_BUSYRA_SSO_URL", "https://id.a3ntech.id"),
         ])
         .is_err()
     );
@@ -883,7 +883,7 @@ async fn sso_disabled_and_config_validation() {
             ("OPSKU_BUSYRA_CLIENT_SECRET", "csec-123456"),
             (
                 "OPSKU_BUSYRA_REDIRECT_URI",
-                "https://busyratech.web.id/opsku/api/v1/auth/busyra/callback"
+                "https://a3ntech.id/opsku/api/v1/auth/busyra/callback"
             ),
         ])
         .is_err()
@@ -893,12 +893,12 @@ async fn sso_disabled_and_config_validation() {
         load(&[
             ("OPSKU_SIGNING_KEY", SIGNING_KEY),
             ("OPSKU_ADMIN_TOKEN", MACHINE),
-            ("OPSKU_BUSYRA_SSO_URL", "https://id.busyratech.web.id"),
+            ("OPSKU_BUSYRA_SSO_URL", "https://id.a3ntech.id"),
             ("OPSKU_BUSYRA_CLIENT_ID", "cid"),
             ("OPSKU_BUSYRA_CLIENT_SECRET", "csec-123456"),
             (
                 "OPSKU_BUSYRA_REDIRECT_URI",
-                "https://busyratech.web.id/wrong/callback"
+                "https://a3ntech.id/wrong/callback"
             ),
         ])
         .is_err()
@@ -907,12 +907,12 @@ async fn sso_disabled_and_config_validation() {
     let cfg = load(&[
         ("OPSKU_SIGNING_KEY", SIGNING_KEY),
         ("OPSKU_ADMIN_TOKEN", MACHINE),
-        ("OPSKU_BUSYRA_SSO_URL", "https://id.busyratech.web.id"),
+        ("OPSKU_BUSYRA_SSO_URL", "https://id.a3ntech.id"),
         ("OPSKU_BUSYRA_CLIENT_ID", "cid"),
         ("OPSKU_BUSYRA_CLIENT_SECRET", "csec-123456"),
         (
             "OPSKU_BUSYRA_REDIRECT_URI",
-            "https://busyratech.web.id/opsku/api/v1/auth/busyra/callback",
+            "https://a3ntech.id/opsku/api/v1/auth/busyra/callback",
         ),
         ("OPSKU_SSO_AUTO_PROVISION_DOMAIN", "corp.example.test"),
     ])

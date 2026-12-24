@@ -16,7 +16,7 @@
 
 ## Global Constraints
 
-- Production stays `https://busyratech.web.id/opsku`. Docs stay `opsku.busyratech.web.id`. Preserve loopback `:8090` and `/api/v1/agent/ws`. No public listing, agent permission change, push, tag or release without separate authorization.
+- Production stays `https://a3ntech.id/opsku`. Docs stay `opsku.a3ntech.id`. Preserve loopback `:8090` and `/api/v1/agent/ws`. No public listing, agent permission change, push, tag or release without separate authorization.
 - Keep Core authoritative. No demo data, wildcard CSRF, auth tokens in URLs, browser storage of secrets or public signup. Unavailable features are visibly unavailable. No prod self-approval, no operator prod secret reveal. Disable auto-provisioning unless configured; default role viewer. TCP only, Redis RDB included.
 - Warm Ivory Claymorphism default, Deep Slate toggle, original OpsKu mark. Follow §5 exactly. Keep keyboard and mobile access. PWA scope `/opsku/` only. No native select/date/time/color, no alert/confirm/prompt or emoji controls.
 - Run from repository root. All fixtures use private disposable databases, dummy credentials and loopback only. Privileged tests require disposable Linux hosts with no production mounts or egress to real providers. Do not test on `sbt`. Tests with unavailable prerequisites must report blocked, never success.

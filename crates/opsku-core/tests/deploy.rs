@@ -23,7 +23,7 @@ use tokio_tungstenite::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const ADMIN_TOKEN: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 const SIGNING_KEY: &str = "opsku-deploy-test-signing-key-0123456789";
 
@@ -754,7 +754,7 @@ async fn deploy_security_gates_capability_lock_and_ws_reconnect() {
                     "revision_no": 1,
                     "source_type": "git_repo",
                     "approved_workspace": stacks_root.join("lock-test").to_string_lossy(),
-                    "git_repo_url": "https://github.com/busyra-tech/repo",
+                    "git_repo_url": "https://github.com/a3ntechid/repo",
                     "git_branch": "main",
                 }),
             },
@@ -920,7 +920,7 @@ async fn deploy_security_gates_capability_lock_and_ws_reconnect() {
                             "source_type": "git_repo",
                             "approved_workspace": stacks_root.join("git-unsafe").to_string_lossy(),
                             "compose_path": "docker-compose.yml",
-                            "git_repo_url": "https://github.com/busyra-tech/unsafe",
+                            "git_repo_url": "https://github.com/a3ntechid/unsafe",
                             "git_branch": "main",
                             "git_token": "ghp_secretMustNotAppearInLogs999"
                         })

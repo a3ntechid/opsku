@@ -1629,7 +1629,7 @@ node_id = '{}'
                 dry_run: true,
                 approval_id: None,
                 params: json!({
-                    "image": "ghcr.io/busyra-tech/vpsku:v3.0.0",
+                    "image": "ghcr.io/a3ntechid/vpsku:v3.0.0",
                     "min_age_hours": 48,
                     "require_trivy_scan": true,
                     "fail_on_severity": "CRITICAL"

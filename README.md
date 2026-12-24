@@ -11,7 +11,7 @@ Built in Rust (Edition 2024, Apache-2.0) + SvelteKit 5 to close operational and 
 - **Production Guardrails:** Compose Security Linter (blocks `0.0.0.0` DB ports, `privileged: true`, default secrets), per-node deploy concurrency lock (`1/server`), healthcheck-gated auto-rollback, `env=prod` two-human approval gate, Safe Pull cooldown + Trivy scan gate, TTL-scoped `nftables` IPv4/TCP whitelist, verified backups (`gzip -t` + SHA-256 + engine checks + S3/R2 SigV4 + pre-restore snapshot), and SSRF-hardened HTTPS webhooks / Telegram alerts.
 - **Official MCP Server (`opsku-mcp`):** expose guarded OpsKu tools to AI coding agents without handing out raw root SSH.
 
-Control plane endpoint: `https://busyratech.web.id/opsku` · Documentation site: `https://opsku.busyratech.web.id`.
+Control plane endpoint: `https://a3ntech.id/opsku` · Documentation site: `https://opsku.a3ntech.id`.
 
 ---
 
@@ -26,13 +26,13 @@ docker compose -f deploy/docker-compose.yml up -d
 docker compose -f deploy/docker-compose.yml exec opsku-core /usr/local/bin/opsku-core setup-code
 ```
 
-Open `http://127.0.0.1:8090/opsku` (or via your reverse proxy at `https://busyratech.web.id/opsku`), enter the single-use setup code to initialize the first administrator, then enroll servers from `/opsku/servers`.
+Open `http://127.0.0.1:8090/opsku` (or via your reverse proxy at `https://a3ntech.id/opsku`), enter the single-use setup code to initialize the first administrator, then enroll servers from `/opsku/servers`.
 
 ### 2. Install `opsku-agent` on a Linux VPS
 
 ```bash
-curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --release v0.1.4 https://busyratech.web.id/opsku <ENROLLMENT_TOKEN>
+curl -fsSL https://github.com/a3ntechid/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh
+sudo bash install-agent.sh --release v0.1.4 https://a3ntech.id/opsku <ENROLLMENT_TOKEN>
 ```
 
 Edit `/etc/opsku-agent/agent.toml` on the VPS to opt into additional capabilities (`ops`, `deploy`, `shell`). Legacy `v0.1.4` agents remain compatible for inventory, metrics, and non-lease operations.

@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const ADMIN_TOKEN: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 const SIGNING_KEY: &str = "opsku-alerts-test-signing-key-0123456789abc";
 

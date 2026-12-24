@@ -1,7 +1,7 @@
 # OpsKu v0.2.0 Upgrade & Rollback Runbook
 
-Target control plane: `https://busyratech.web.id/opsku`  
-Documentation host (unchanged): `https://opsku.busyratech.web.id`
+Target control plane: `https://a3ntech.id/opsku`  
+Documentation host (unchanged): `https://opsku.a3ntech.id`
 
 > [!WARNING]
 > **Schema Forward-Compatibility Boundary:** SQLx `0.8.6` refuses to start an older `opsku-core` binary against an upgraded database (`MigrateError::VersionMissing(4)` once migration `0004` is applied). **Never** point `opsku-core v0.1.4` at a `v0.2.0` database or delete rows from `_sqlx_migrations`.
@@ -57,7 +57,7 @@ Also back up runtime environment variables (`OPSKU_SIGNING_KEY`, `OPSKU_ADMIN_TO
 2. Configure required runtime environment variables:
    - `OPSKU_SIGNING_KEY` (32+ random characters — preserve existing key or coordinate rotation before retiring old keys)
    - `OPSKU_ADMIN_TOKEN` (24+ random characters)
-   - `OPSKU_PUBLIC_ORIGIN=https://busyratech.web.id`
+   - `OPSKU_PUBLIC_ORIGIN=https://a3ntech.id`
    - `OPSKU_BASE_PATH=/opsku`
    - `OPSKU_WEB_UPSTREAM=http://opsku-web:3000`
    - `OPSKU_TRUSTED_PROXY_CIDRS` (exact `/32` or `/128` CIDR of immediate ingress proxy only; leave empty if terminated directly)
@@ -69,7 +69,7 @@ Also back up runtime environment variables (`OPSKU_SIGNING_KEY`, `OPSKU_ADMIN_TO
 docker compose -f deploy/docker-compose.yml exec opsku-core /usr/local/bin/opsku-core setup-code
 ```
 
-   Complete Initial Admin Setup at `https://busyratech.web.id/opsku/login`, then verify health and agent reconnection:
+   Complete Initial Admin Setup at `https://a3ntech.id/opsku/login`, then verify health and agent reconnection:
 
 ```bash
 curl -fsS http://127.0.0.1:8090/api/v1/health

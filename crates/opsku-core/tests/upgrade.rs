@@ -18,7 +18,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://busyratech.web.id";
+const ORIGIN: &str = "https://a3ntech.id";
 const ADMIN_TOKEN: &str = "adm_upgrade_rehearsal_0123456789";
 const SIGNING_KEY: &str = "opsku-upgrade-test-signing-key-012345678";
 

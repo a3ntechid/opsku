@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use thiserror::Error;
 use url::Url;
 
-pub const DEFAULT_ORIGIN: &str = "https://busyratech.web.id";
+pub const DEFAULT_ORIGIN: &str = "https://a3ntech.id";
 pub const SSO_CALLBACK_PATH: &str = "/opsku/api/v1/auth/busyra/callback";
 
 const FORBIDDEN_PLACEHOLDERS: &[&str] = &[
