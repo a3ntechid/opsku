@@ -24,6 +24,8 @@ function isPublicPath(pathname: string): boolean {
 function applySecurityHeaders(headers: Headers, pathname: string): void {
 	headers.set('X-Content-Type-Options', 'nosniff');
 	headers.set('X-Frame-Options', 'DENY');
+	headers.set('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+	headers.set('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self' https://a3ntech.id");
 	headers.set(
 		'Referrer-Policy',
 		pathname === `${BASE}/login` ? 'no-referrer' : 'strict-origin-when-cross-origin'
