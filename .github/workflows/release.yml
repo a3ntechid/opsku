@@ -34,7 +34,7 @@ jobs:
           cp target/release/opsku-core out/opsku-core-linux-${{ matrix.arch }}
           cp target/release/opsku-mcp out/opsku-mcp-linux-${{ matrix.arch }}
           cp target/release/opsku-core out/opsku-core-linux-${{ matrix.docker_arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.arch }}
           path: out/
