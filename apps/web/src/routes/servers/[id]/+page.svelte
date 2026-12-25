@@ -966,7 +966,7 @@
 									class="clay-input font-mono"
 									required
 									bind:value={logTarget}
-									placeholder={logSource === 'docker' ? 'busyratech-api' : 'nginx.service'}
+									placeholder={logSource === 'docker' ? 'a3ntech-api' : 'nginx.service'}
 								/>
 							</label>
 
