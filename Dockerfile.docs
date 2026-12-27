@@ -4,4 +4,12 @@ COPY docs/site/index.html /usr/share/nginx/html/index.html
 COPY docs/site/robots.txt /usr/share/nginx/html/robots.txt
 COPY docs/site/sitemap.xml /usr/share/nginx/html/sitemap.xml
 COPY docs/site/og-image.png /usr/share/nginx/html/og-image.png
+COPY docs/site/favicon.ico /usr/share/nginx/html/favicon.ico
+COPY docs/site/favicon.svg /usr/share/nginx/html/favicon.svg
+COPY docs/site/favicon-16x16.png /usr/share/nginx/html/favicon-16x16.png
+COPY docs/site/favicon-32x32.png /usr/share/nginx/html/favicon-32x32.png
+COPY docs/site/favicon-48x48.png /usr/share/nginx/html/favicon-48x48.png
+COPY docs/site/apple-touch-icon.png /usr/share/nginx/html/apple-touch-icon.png
+COPY docs/site/icon-192.png /usr/share/nginx/html/icon-192.png
+COPY docs/site/icon-512.png /usr/share/nginx/html/icon-512.png
 EXPOSE 8080
