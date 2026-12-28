@@ -20,13 +20,7 @@ services:
     networks:
       - opsku_internal
     healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "fetch('http://127.0.0.1:3000/opsku/offline').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-        ]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/opsku/offline"]
       interval: 30s
       timeout: 5s
       retries: 3
