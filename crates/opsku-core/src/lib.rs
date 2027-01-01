@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{
     Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
     collections::HashMap,
@@ -349,8 +349,11 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let options = database_url
         .parse::<SqliteConnectOptions>()?
         .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(std::time::Duration::from_secs(5))
         .foreign_keys(true)
+        // Keep WAL checkpoints small & incremental to prevent multi-second write stalls.
+        .pragma("wal_autocheckpoint", "200")
         // REPLACE must not bypass the last-admin DELETE trigger.
         .pragma("recursive_triggers", "ON");
     const CHECK_CONNECTION: &str = "SELECT

@@ -80,6 +80,15 @@ pub fn compute_metrics_stale(
 
 pub async fn prune_expired_metrics(db: &SqlitePool, now_unix: i64) -> Result<u64, sqlx::Error> {
     let cutoff = now_unix - METRICS_RETENTION_SECS;
+    let has_expired: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM node_metrics_history WHERE recorded_at < ?)",
+    )
+    .bind(cutoff)
+    .fetch_one(db)
+    .await?;
+    if !has_expired {
+        return Ok(0);
+    }
     let res = sqlx::query(
         "DELETE FROM node_metrics_history
          WHERE id IN (

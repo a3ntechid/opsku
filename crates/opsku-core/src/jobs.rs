@@ -1431,18 +1431,35 @@ async fn apply_reconcile_reply(
 
 pub async fn reconcile_and_dispatch_at(state: &AppState, now_unix: i64) {
     // 1. Expire stale leases and deadlines into 'reconciling' (still holding node lock).
-    let _ = sqlx::query(
-        "UPDATE jobs
-         SET status = 'reconciling', updated_at = ?
-         WHERE status IN ('claimed', 'running')
-           AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-             OR (deadline_at IS NOT NULL AND deadline_at <= ?))",
+    // Guard with a lock-free read so the 2s worker does not take a SQLite write lock when idle.
+    let has_stale_jobs: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM jobs
+             WHERE status IN ('claimed', 'running')
+               AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                 OR (deadline_at IS NOT NULL AND deadline_at <= ?))
+         )",
     )
     .bind(now_unix)
     .bind(now_unix)
-    .bind(now_unix)
-    .execute(&state.db)
-    .await;
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+
+    if has_stale_jobs {
+        let _ = sqlx::query(
+            "UPDATE jobs
+             SET status = 'reconciling', updated_at = ?
+             WHERE status IN ('claimed', 'running')
+               AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                 OR (deadline_at IS NOT NULL AND deadline_at <= ?))",
+        )
+        .bind(now_unix)
+        .bind(now_unix)
+        .bind(now_unix)
+        .execute(&state.db)
+        .await;
+    }
 
     // 2. Reconcile 'reconciling' jobs for connected nodes.
     let reconciling_rows = sqlx::query(

@@ -1590,7 +1590,20 @@ async fn deliver_claimed_or_single(
 /// Claims due/expired-lease outbox rows and delivers them independently of rule evaluation
 /// (survives restart with zero new incident activity).
 pub async fn deliver_pending_alerts_at(state: &AppState, now_unix: i64) -> usize {
-    if let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await {
+    let has_expired_sending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM alert_events
+             WHERE delivery_status = 'sending' AND lease_expires_at <= ?
+         )",
+    )
+    .bind(now_unix)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+
+    if has_expired_sending
+        && let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await
+    {
         let _ = sqlx::query(
             "UPDATE alert_events
              SET delivery_status = 'pending',
