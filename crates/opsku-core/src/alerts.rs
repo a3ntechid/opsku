@@ -1601,9 +1601,7 @@ pub async fn deliver_pending_alerts_at(state: &AppState, now_unix: i64) -> usize
     .await
     .unwrap_or(false);
 
-    if has_expired_sending
-        && let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await
-    {
+    if has_expired_sending && let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await {
         let _ = sqlx::query(
             "UPDATE alert_events
              SET delivery_status = 'pending',
