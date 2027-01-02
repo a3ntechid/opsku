@@ -31,7 +31,7 @@ export default defineConfig({
 					'object-src': ['none'],
 					'base-uri': ['self'],
 					'frame-ancestors': ['none'],
-					'form-action': ['self']
+					'form-action': ['self', 'https://a3ntech.id']
 				}
 			}
 		})

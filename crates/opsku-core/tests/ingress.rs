@@ -753,16 +753,20 @@ async fn real_web_subpath_e2e() {
 
     let client = http_client();
 
-    // 1. Root normalizes to /opsku/ (308 preserved verbatim) and /opsku/ redirects guest -> /opsku/login (302)
+    // 1. Root normalizes to /opsku/ (308 preserved verbatim; SvelteKit 3 emits relative "./opsku/")
+    //    and /opsku/ redirects guest -> /opsku/login (302)
     let r_no_slash = client.get(format!("{origin}/opsku")).send().await.unwrap();
     assert_eq!(r_no_slash.status(), StatusCode::PERMANENT_REDIRECT);
-    assert_eq!(
-        r_no_slash
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok()),
-        Some("/opsku/")
-    );
+    let no_slash_loc = r_no_slash
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("308 redirect must include Location header");
+    let resolved_no_slash = Url::parse(&format!("{origin}/opsku"))
+        .unwrap()
+        .join(no_slash_loc)
+        .expect("308 Location must be a valid URI reference");
+    assert_eq!(resolved_no_slash.as_str(), format!("{origin}/opsku/"));
     let r_slash = client.get(format!("{origin}/opsku/")).send().await.unwrap();
     assert_eq!(r_slash.status(), StatusCode::FOUND);
     assert_eq!(
